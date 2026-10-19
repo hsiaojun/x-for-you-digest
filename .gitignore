@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+logs/
+tmp/
+reports/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
