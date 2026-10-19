@@ -5,17 +5,31 @@ import type { AppConfig } from "../config.js";
 import { openPersistentContext } from "../browser/context.js";
 import { extractPosts } from "../browser/extractor.js";
 import { acquireBrowserProfileLock } from "../browser/lock.js";
-import { detectStopCondition, goToForYou } from "../browser/x-home.js";
+import { detectStopCondition, goToForYou, waitForTimelineRender } from "../browser/x-home.js";
 import { scrollFeed } from "../browser/scroller.js";
 import type { CaptureState, StopReason } from "../domain/capture-run.js";
 import { captureStatusFor, nextStaleCount, stopReasonFor } from "../domain/capture-run.js";
+import type { ExtractedPost } from "../domain/post.js";
+import type { ClusterResult } from "./cluster.js";
+import { clusterTopics } from "./cluster.js";
 import { openDatabase } from "../db/index.js";
 import { Repository } from "../db/repository.js";
 import { log } from "../utils/logger.js";
 
-export interface CaptureResult { runId: number; status: "completed" | "failed" | "interrupted"; stopReason: StopReason; uniquePosts: number; globallyNewPosts: number; scrollCount: number }
+export interface CaptureResult {
+  runId: number;
+  status: "completed" | "failed" | "interrupted";
+  stopReason: StopReason;
+  uniquePosts: number;
+  globallyNewPosts: number;
+  scrollCount: number;
+  topics: ClusterResult;
+}
 
-export async function capture(config: AppConfig, overrides: Partial<Pick<AppConfig, "targetUniquePosts" | "maxScrolls" | "maxDurationMinutes">> = {}): Promise<CaptureResult> {
+export async function capture(
+  config: AppConfig,
+  overrides: Partial<Pick<AppConfig, "targetUniquePosts" | "maxScrolls" | "maxDurationMinutes">> = {},
+): Promise<CaptureResult> {
   const settings = { ...config, ...overrides };
   mkdirSync(dirname(resolve(settings.databasePath)), { recursive: true });
   mkdirSync(resolve(settings.browserProfilePath), { recursive: true, mode: 0o700 });
@@ -31,6 +45,27 @@ export async function capture(config: AppConfig, overrides: Partial<Pick<AppConf
   let stopReason: StopReason = "page_failure";
   let uniquePosts = 0;
   let globallyNewPosts = 0;
+
+  // 话题归并是“采集的一部分”，不是采集后的独立步骤：
+  // Ctrl+C 中断时，已经看到的帖子也必须沉淀成话题，否则这批数据就白看了。
+  const topics: ClusterResult = { assigned: 0, newTopics: 0, updatedTopics: 0, discovered: 0, resurfaced: 0, surging: 0, topicIds: [] };
+  const clusterBatch = (posts: ExtractedPost[]): void => {
+    if (posts.length === 0) return;
+    try {
+      const result = clusterTopics(repository, runId, posts);
+      topics.assigned += result.assigned;
+      topics.newTopics += result.newTopics;
+      topics.updatedTopics += result.updatedTopics;
+      topics.discovered += result.discovered;
+      topics.resurfaced += result.resurfaced;
+      topics.surging += result.surging;
+      for (const id of result.topicIds) if (!topics.topicIds.includes(id)) topics.topicIds.push(id);
+    } catch (error) {
+      // 聚类失败不能让已采集的帖子丢失：记录后继续采集。
+      log(`run=${runId} 话题归并失败：${safeError(error)}`);
+    }
+  };
+
   const onInterrupt = (): void => { interrupted = true; };
   process.once("SIGINT", onInterrupt);
   try {
@@ -39,7 +74,15 @@ export async function capture(config: AppConfig, overrides: Partial<Pick<AppConf
     await page.goto("https://x.com/home", { waitUntil: "domcontentloaded", timeout: 60_000 });
     const gate = await detectStopCondition(page);
     if (gate) { stopReason = gate; finished = true; }
-    else if (!await goToForYou(page)) { stopReason = "page_failure"; finished = true; }
+    else {
+      // X 是单页应用：goto(domcontentloaded) 回来时信息流常常还没挂上 DOM。
+      // 先等时间线渲染，超时再复查是不是被踢到登录/挑战屏——否则会把“渲染慢”误报成 page_failure。
+      if (!await waitForTimelineRender(page, settings.renderWaitMs)) {
+        const retryGate = await detectStopCondition(page);
+        if (retryGate) { stopReason = retryGate; finished = true; }
+        else if (!await goToForYou(page)) { stopReason = "page_failure"; finished = true; }
+      }
+    }
     let staleScrolls = 0;
 
     while (!finished) {
@@ -56,6 +99,7 @@ export async function capture(config: AppConfig, overrides: Partial<Pick<AppConf
         if (result.isNewGlobal) globallyNewPosts++;
         if (result.isNewInRun) newInThisScroll++;
       }
+      clusterBatch(extracted);
       staleScrolls = nextStaleCount(staleScrolls, newInThisScroll > 0);
       const state: CaptureState = { uniquePosts, scrollCount, elapsedMs: Date.now() - startedAt, staleScrolls };
       const reason = stopReasonFor(state, settings);
@@ -67,14 +111,14 @@ export async function capture(config: AppConfig, overrides: Partial<Pick<AppConf
     }
     const status = captureStatusFor(stopReason);
     repository.finishRun(runId, status, stopReason, scrollCount);
-    const result = { runId, status, stopReason, uniquePosts, globallyNewPosts, scrollCount } as const;
-    log(`run=${runId} status=${status} stop_reason=${stopReason} unique_posts=${uniquePosts} globally_new_posts=${globallyNewPosts} scroll_count=${scrollCount} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s`);
+    const result = { runId, status, stopReason, uniquePosts, globallyNewPosts, scrollCount, topics } as const;
+    log(`run=${runId} status=${status} stop_reason=${stopReason} unique_posts=${uniquePosts} globally_new_posts=${globallyNewPosts} scroll_count=${scrollCount} topics=${topics.topicIds.length} new_topics=${topics.newTopics} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s`);
     return result;
   } catch (error) {
     const reason = interrupted ? "interrupted" : stopReason === "page_failure" ? "page_failure" : stopReason;
     repository.finishRun(runId, interrupted ? "interrupted" : "failed", reason, scrollCount, safeError(error));
     log(`run=${runId} status=${interrupted ? "interrupted" : "failed"} stop_reason=${reason} error=${safeError(error)}`);
-    return { runId, status: interrupted ? "interrupted" : "failed", stopReason: reason, uniquePosts, globallyNewPosts, scrollCount };
+    return { runId, status: interrupted ? "interrupted" : "failed", stopReason: reason, uniquePosts, globallyNewPosts, scrollCount, topics };
   } finally {
     process.removeListener("SIGINT", onInterrupt);
     await closeContext(context);

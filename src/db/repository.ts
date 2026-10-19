@@ -1,12 +1,95 @@
 import type Database from "better-sqlite3";
 import type { ExtractedPost, StoredPost } from "../domain/post.js";
 import type { CaptureStatus, StopReason } from "../domain/capture-run.js";
-import { nowIso, dateKeyForIso, addLocalDays } from "../utils/time.js";
+import type { Anchor, CorpusStats, TopicCard, TopicEventKind, TopicStatus } from "../domain/topic.js";
+import { statusFor } from "../domain/topic.js";
+import type { TermFrequency } from "../domain/terms.js";
+import { nowIso, dateKeyForIso, addLocalDays, localDateKey } from "../utils/time.js";
 
 export interface RunPostResult { isNewGlobal: boolean; isNewInRun: boolean; uniquePosts: number }
 
+export interface TopicRow {
+  id: number;
+  slug: string;
+  title: string;
+  summary: string | null;
+  card_json: string | null;
+  card_generated_at: string | null;
+  card_model: string | null;
+  card_error: string | null;
+  status: TopicStatus;
+  first_seen_at: string;
+  last_seen_at: string;
+  observation_count: number;
+  post_count: number;
+  author_count: number;
+  discovered_on: string;
+  last_observed_on: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TopicPostRow {
+  tweet_id: string;
+  canonical_url: string;
+  author_handle: string | null;
+  author_name: string | null;
+  text: string | null;
+  published_at: string | null;
+  seen_count: number;
+  first_seen_at: string;
+}
+
+export interface BriefTopic {
+  id: number;
+  slug: string;
+  title: string;
+  summary: string | null;
+  card: TopicCard | null;
+  status: TopicStatus;
+  observationCount: number;
+  postCount: number;
+  authorCount: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  /** 当天（或报告窗口内）被观察到的次数。 */
+  observedInWindow: number;
+  /** 当天是否首次沉淀。 */
+  isNewToday: boolean;
+  /** 当天是否从 quiet/dormant 状态重新出现。 */
+  isResurfacedToday: boolean;
+  /** 当天是否正在发酵（单日被反复推荐）。 */
+  isSurgingToday: boolean;
+  topPosts: TopicPostRow[];
+  topAuthors: string[];
+}
+
+export interface DailyBrief {
+  date: string;
+  stats: {
+    runCount: number;
+    uniquePosts: number;
+    globallyNewPosts: number;
+    promotedPosts: number;
+    topicCount: number;
+    newTopicCount: number;
+    resurfacedTopicCount: number;
+    surgingTopicCount: number;
+    /** 重复率：同一话题被反复推荐的强度，帮助理解“刷了几十次”到底多重复。 */
+    repeatRatio: number;
+  };
+  runs: RunRow[];
+  topics: BriefTopic[];
+  recurring: BriefTopic[];
+  previous7Days: Record<string, number>;
+}
+
 export class Repository {
   constructor(private readonly db: Database.Database) {}
+
+  // ---------------------------------------------------------------------------
+  // 采集 run 与帖子
+  // ---------------------------------------------------------------------------
 
   createRun(startedAt = nowIso()): number {
     return Number(this.db.prepare("INSERT INTO capture_runs(started_at,status) VALUES (?, 'running')").run(startedAt).lastInsertRowid);
@@ -60,62 +143,688 @@ export class Repository {
     return this.db.prepare("SELECT * FROM capture_runs WHERE id=?").get(id) as Record<string, unknown> | undefined;
   }
 
-  getDigestInput(date: string, excludePromoted: boolean): DigestInput {
-    const validRunFilter = "(status='completed' OR (status IN ('interrupted','failed') AND unique_posts>0))";
-    const runs = this.db.prepare(`SELECT * FROM capture_runs WHERE ${validRunFilter} AND date(started_at,'localtime')=? ORDER BY started_at`).all(date) as RunRow[];
-    const runIds = runs.map((r) => r.id);
-    const allPosts: DigestPost[] = runIds.length === 0 ? [] : (this.db.prepare(`
-      SELECT p.*, SUM(rp.seen_count) AS daily_seen_count
-      FROM run_posts rp JOIN posts p USING(tweet_id)
-      WHERE rp.run_id IN (${runIds.map(() => "?").join(",")})
-      GROUP BY p.tweet_id ORDER BY MIN(rp.first_seen_at)
-    `).all(...runIds) as Record<string, unknown>[]).map(mapDigestPost);
-    const promotedPosts = allPosts.filter((p) => p.isPromoted).length;
-    const includedPosts = excludePromoted ? allPosts.filter((p) => !p.isPromoted) : allPosts;
-    const globallyNewPosts = allPosts.filter((p) => dateKeyForIso(p.firstSeenAt) === date).length;
-    const sevenDays: Record<string, number> = {};
-    for (let offset = 7; offset >= 1; offset--) {
-      const key = addLocalDays(date, -offset);
-      const dayRuns = this.db.prepare(`SELECT id FROM capture_runs WHERE ${validRunFilter} AND date(started_at,'localtime')=?`).all(key) as { id: number }[];
-      const ids = dayRuns.map((r) => r.id);
-      sevenDays[key] = ids.length ? Number((this.db.prepare(`SELECT COUNT(DISTINCT tweet_id) AS n FROM run_posts WHERE run_id IN (${ids.map(() => "?").join(",")})`).get(...ids) as { n: number }).n) : 0;
+  getPostSeenCount(runId: number, tweetId: string): number {
+    const row = this.db.prepare("SELECT seen_count FROM run_posts WHERE run_id=? AND tweet_id=?").get(runId, tweetId) as { seen_count: number } | undefined;
+    return row?.seen_count ?? 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 关键词倒排（聚类语料 + 本地检索）
+  // ---------------------------------------------------------------------------
+
+  savePostTerms(tweetId: string, frequency: TermFrequency): void {
+    const insert = this.db.prepare("INSERT INTO post_terms(term,tweet_id,tf) VALUES(?,?,?) ON CONFLICT(term,tweet_id) DO UPDATE SET tf=excluded.tf");
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM post_terms WHERE tweet_id=?").run(tweetId);
+      for (const [term, tf] of frequency) insert.run(term, tweetId, tf);
+    });
+    tx();
+  }
+
+  /** 跨帖语料统计。IDF 依赖它，所以先有语料才谈得上“一个词有多罕见”。 */
+  getCorpusStats(): CorpusStats {
+    const documentCount = Number((this.db.prepare("SELECT COUNT(*) AS n FROM posts").get() as { n: number }).n);
+    const rows = this.db.prepare("SELECT term, COUNT(*) AS df FROM post_terms GROUP BY term").all() as { term: string; df: number }[];
+    const documentFrequency = new Map<string, number>();
+    for (const row of rows) documentFrequency.set(row.term, row.df);
+    return { documentCount, documentFrequency };
+  }
+
+  /** 本地全文检索：按关键词命中帖子，按 IDF 权重评分，不联网、不依赖 FTS 分词。 */
+  searchPosts(query: string, limit = 20): StoredPost[] {
+    // 中文整句不能当成一个词去查（倒排表里存的是 2–4 字切片），
+    // 所以把连续中文串再切成 2 字与 3 字词，这样「GPT-5.2 的上下文多长」也能命中。
+    const terms = new Set<string>();
+    for (const chunk of query.toLowerCase().match(/[\u4e00-\u9fa5]+|[a-z][a-z0-9.\-_+]*|\d+(?:\.\d+)?[a-z%]*/g) ?? []) {
+      if (/[\u4e00-\u9fa5]/.test(chunk)) {
+        if (chunk.length <= 4) terms.add(chunk);
+        for (let i = 0; i + 2 <= chunk.length; i++) terms.add(chunk.slice(i, i + 2));
+      } else if (chunk.length >= 2) {
+        terms.add(chunk);
+      }
     }
+    if (terms.size === 0) return [];
+    const corpus = this.getCorpusStats();
+    const score = new Map<string, number>();
+    for (const term of terms) {
+      const idf = Math.log((corpus.documentCount + 1) / ((corpus.documentFrequency.get(term) ?? 0) + 1)) + 1;
+      const rows = this.db.prepare("SELECT tweet_id, tf FROM post_terms WHERE term=?").all(term) as { tweet_id: string; tf: number }[];
+      for (const row of rows) score.set(row.tweet_id, (score.get(row.tweet_id) ?? 0) + idf * (1 + Math.log(row.tf)));
+    }
+    const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, limit);
+    return ranked.map(([tweetId]) => this.getPost(tweetId)).filter((post): post is StoredPost => post !== null);
+  }
+
+  getPost(tweetId: string): StoredPost | null {
+    const row = this.db.prepare("SELECT * FROM posts WHERE tweet_id=?").get(tweetId) as Record<string, unknown> | undefined;
+    if (!row) return null;
     return {
-      date,
-      captureStats: { runCount: runs.length, uniquePosts: allPosts.length, globallyNewPosts, promotedPosts },
-      posts: includedPosts,
-      previous7Days: sevenDays,
-      runs: runs.map((run) => ({ status: run.status, stopReason: run.stop_reason, uniquePosts: run.unique_posts })),
+      tweetId: String(row.tweet_id),
+      authorHandle: row.author_handle as string | null,
+      authorName: row.author_name as string | null,
+      text: row.text as string | null,
+      canonicalUrl: String(row.canonical_url),
+      publishedAt: row.published_at as string | null,
+      isReply: Boolean(row.is_reply),
+      isRepost: Boolean(row.is_repost),
+      isQuote: Boolean(row.is_quote),
+      isPromoted: Boolean(row.is_promoted),
+      hasImage: Boolean(row.has_image),
+      hasVideo: Boolean(row.has_video),
+      firstSeenAt: String(row.first_seen_at),
+      lastSeenAt: String(row.last_seen_at),
     };
   }
 
-  getStats(): { totalPosts: number; totalRuns: number; recentRuns: RunRow[]; topAuthors: { author_handle: string; count: number }[]; stopReasons: { stop_reason: string; count: number }[] } {
+  // ---------------------------------------------------------------------------
+  // 话题
+  // ---------------------------------------------------------------------------
+
+  getTopicIdForPost(tweetId: string): number | null {
+    const row = this.db.prepare("SELECT topic_id FROM post_topics WHERE tweet_id=?").get(tweetId) as { topic_id: number } | undefined;
+    return row?.topic_id ?? null;
+  }
+
+  getTopic(id: number): TopicRow | null {
+    return (this.db.prepare("SELECT * FROM topics WHERE id=?").get(id) as TopicRow | undefined) ?? null;
+  }
+
+  getTopicBySlug(slug: string): TopicRow | null {
+    return (this.db.prepare("SELECT * FROM topics WHERE slug=?").get(slug) as TopicRow | undefined) ?? null;
+  }
+
+  /** 聚类候选：最近活跃的话题优先，避免与很久以前的话题误合并。 */
+  getTopicCandidates(limit = 200): { id: number; slug: string; last_seen_at: string }[] {
+    return this.db
+      .prepare("SELECT id, slug, last_seen_at FROM topics WHERE status != 'dormant' ORDER BY last_seen_at DESC LIMIT ?")
+      .all(limit) as { id: number; slug: string; last_seen_at: string }[];
+  }
+
+  getTopicSlugs(): Set<string> {
+    const rows = this.db.prepare("SELECT slug FROM topics").all() as { slug: string }[];
+    return new Set(rows.map((row) => row.slug));
+  }
+
+  getTopicAnchors(topicId: number): Map<string, Anchor> {
+    const rows = this.db.prepare("SELECT term, weight, kind FROM topic_anchors WHERE topic_id=?").all(topicId) as Anchor[];
+    return new Map(rows.map((row) => [row.term, row]));
+  }
+
+  saveTopicAnchors(topicId: number, anchors: Map<string, Anchor>): void {
+    const insert = this.db.prepare("INSERT INTO topic_anchors(topic_id,term,weight,kind) VALUES(?,?,?,?) ON CONFLICT(topic_id,term) DO UPDATE SET weight=excluded.weight");
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM topic_anchors WHERE topic_id=?").run(topicId);
+      for (const anchor of anchors.values()) insert.run(topicId, anchor.term, anchor.weight, anchor.kind);
+    });
+    tx();
+  }
+
+  createTopic(input: { slug: string; title: string; anchors: Map<string, Anchor>; now: Date }): number {
+    const iso = input.now.toISOString();
+    const day = localDateKey(input.now);
+    const id = Number(
+      this.db
+        .prepare(`INSERT INTO topics(slug,title,status,first_seen_at,last_seen_at,discovered_on,last_observed_on,created_at,updated_at)
+          VALUES(?,?,'active',?,?,?,?,?,?)`)
+        .run(input.slug, input.title, iso, iso, day, day, iso, iso).lastInsertRowid,
+    );
+    this.saveTopicAnchors(id, input.anchors);
+    return id;
+  }
+
+  assignPostToTopic(tweetId: string, topicId: number, method: "anchor" | "manual", score: number, now = new Date()): void {
+    this.db
+      .prepare(`INSERT INTO post_topics(tweet_id,topic_id,method,score,assigned_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(tweet_id) DO UPDATE SET topic_id=excluded.topic_id,method=excluded.method,score=excluded.score,assigned_at=excluded.assigned_at`)
+      .run(tweetId, topicId, method, score, now.toISOString());
+  }
+
+  /** 话题内最早一条帖子的首次观察时间，用于重建时回填发现日期。 */
+  getEarliestPostSeen(topicId: number): string | null {
+    const row = this.db
+      .prepare(`SELECT MIN(p.first_seen_at) AS first FROM post_topics pt
+                JOIN posts p ON p.tweet_id = pt.tweet_id WHERE pt.topic_id=?`)
+      .get(topicId) as { first: string | null } | undefined;
+    return row?.first ?? null;
+  }
+
+  /**
+   * 把话题的“发现时间”回填到最早观察时间。
+   *
+   * 只在 recluster 重建时使用：重建会让所有话题看起来都是刚刚发现的，
+   * 从而污染简报的「今天新发现」。注意 last_seen_at 不回填——那是真实观察时间。
+   */
+  backdateTopicDiscovery(topicId: number, firstSeenAt: string): void {
+    this.db
+      .prepare("UPDATE topics SET first_seen_at=?, discovered_on=? WHERE id=?")
+      .run(firstSeenAt, localDateKey(new Date(firstSeenAt)), topicId);
+  }
+
+  /**
+   * 幂等记录“正在发酵”事件：同一个 run 对同一个话题只写一次。
+   * 返回 true 表示本次是新写入，调用方据此计数。
+   */
+  markSurgingOnce(topicId: number, runId: number, now: Date, observed: number): boolean {
+    const existing = this.db
+      .prepare("SELECT id FROM topic_events WHERE topic_id=? AND run_id=? AND kind='surging' LIMIT 1")
+      .get(topicId, runId) as { id: number } | undefined;
+    if (existing) return false;
+    this.recordTopicEvent(topicId, runId, "surging", now, `本轮被推荐 ${observed} 次`);
+    return true;
+  }
+
+  getTopicLifecycle(topicId: number): { lastSeenAt: string } | null {
+    const row = this.db.prepare("SELECT last_seen_at FROM topics WHERE id=?").get(topicId) as { last_seen_at: string } | undefined;
+    return row ? { lastSeenAt: row.last_seen_at } : null;
+  }
+
+  /**
+   * 重算话题标题。
+   *
+   * 标题质量直接决定沉淀库能不能读，而单条帖子的“最强词”往往是噪声
+   * （"supports"、"completes"）。改用**话题内文档频率**排序：一个词出现在越多
+   * 相关帖子里，就越可能是这件事的名字；再优先选实体型词（标签/型号/专名）。
+   */
+  retitleTopic(topicId: number): void {
+    const topic = this.getTopic(topicId);
+    if (!topic) return;
+
+    // 中文没有分词器，二元字组会切出“一次”“不错”这类碎片，不适合当标题。
+    // 因此标题优先用实体型词（标签/型号/专名/数量），没有就退回代表性帖子的首句。
+    const rows = this.db
+      .prepare(`SELECT t.term AS term, COUNT(DISTINCT t.tweet_id) AS df, SUM(t.tf) AS tf, MAX(ta.weight) AS weight
+                FROM post_topics pt
+                JOIN post_terms t ON t.tweet_id = pt.tweet_id
+                JOIN topic_anchors ta ON ta.topic_id = pt.topic_id AND ta.term = t.term
+                WHERE pt.topic_id = ?
+                GROUP BY t.term
+                ORDER BY df DESC, weight DESC, t.term ASC
+                LIMIT 20`)
+      .all(topicId) as { term: string; df: number; tf: number; weight: number }[];
+    if (rows.length === 0) return;
+
+    const isEntityTerm = (term: string): boolean => /^[@#$]/.test(term) || /[a-z0-9]/.test(term);
+    // 只有“多帖共享”的实体词才配当标题：df=1 的英文词往往是 "completes"、"supports"
+    // 这类叙述性动词，拼出来的标题毫无信息量。
+    const entities = rows
+      .filter((row) => isEntityTerm(row.term) && row.df >= 2)
+      .sort((a, b) => b.df - a.df || b.weight - a.weight || b.tf - a.tf || a.term.localeCompare(b.term))
+      .slice(0, 3)
+      .map((row) => row.term);
+
+    let title = entities.join(" · ");
+    if (!title) {
+      // 纯中文话题：用被推荐最多的那条帖子的首句，比字组碎片可读得多。
+      const representative = this.db
+        .prepare(`SELECT p.text AS text FROM post_topics pt
+                  JOIN posts p ON p.tweet_id = pt.tweet_id
+                  LEFT JOIN run_posts rp ON rp.tweet_id = pt.tweet_id
+                  WHERE pt.topic_id = ?
+                  GROUP BY p.tweet_id
+                  ORDER BY COALESCE(SUM(rp.seen_count),0) DESC, p.first_seen_at ASC
+                  LIMIT 1`)
+        .get(topicId) as { text: string | null } | undefined;
+      title = firstSentence(representative?.text ?? "") || topic.title;
+    }
+    if (title && title !== topic.title) {
+      this.db.prepare("UPDATE topics SET title=?,updated_at=? WHERE id=?").run(title, nowIso(), topicId);
+    }
+  }
+
+  /**
+   * 重新聚合话题的统计字段。全部从底表算，保证可以随时重算而不会漂移。
+   * observation_count 是“同一话题被推荐的总次数”，跨 run 累加 run_posts.seen_count。
+   */
+  refreshTopicStats(topicId: number, now = new Date()): { status: TopicStatus; observationCount: number; postCount: number } {
+    const aggregate = this.db
+      .prepare(`SELECT COUNT(DISTINCT pt.tweet_id) AS post_count,
+                       COUNT(DISTINCT p.author_handle) AS author_count,
+                       COALESCE(SUM(rp.seen_count), 0) AS observation_count,
+                       MIN(p.first_seen_at) AS first_seen,
+                       MAX(rp.last_seen_at) AS last_seen
+                FROM post_topics pt
+                JOIN posts p ON p.tweet_id = pt.tweet_id
+                LEFT JOIN run_posts rp ON rp.tweet_id = pt.tweet_id
+                WHERE pt.topic_id = ?`)
+      .get(topicId) as { post_count: number; author_count: number; observation_count: number; first_seen: string | null; last_seen: string | null };
+    const lastSeen = aggregate.last_seen ?? now.toISOString();
+    const status = statusFor(lastSeen, now);
+    this.db
+      .prepare(`UPDATE topics SET observation_count=?,post_count=?,author_count=?,first_seen_at=COALESCE(?,first_seen_at),
+        last_seen_at=?,last_observed_on=?,status=?,updated_at=? WHERE id=?`)
+      .run(
+        Number(aggregate.observation_count),
+        Number(aggregate.post_count),
+        Number(aggregate.author_count),
+        aggregate.first_seen,
+        lastSeen,
+        localDateKey(new Date(lastSeen)),
+        status,
+        now.toISOString(),
+        topicId,
+      );
+    return { status, observationCount: Number(aggregate.observation_count), postCount: Number(aggregate.post_count) };
+  }
+
+  /** 把卡片写入话题；失败时记录 card_error 而不是丢掉话题。 */
+  saveTopicCard(topicId: number, card: TopicCard | null, model: string, now = new Date(), error: string | null = null): void {
+    if (card) {
+      this.db
+        .prepare("UPDATE topics SET card_json=?,card_generated_at=?,card_model=?,card_error=NULL,summary=?,updated_at=? WHERE id=?")
+        .run(JSON.stringify(card), now.toISOString(), model, card.whatItIs, now.toISOString(), topicId);
+    } else {
+      this.db.prepare("UPDATE topics SET card_error=?,card_model=?,updated_at=? WHERE id=?").run(error ?? "unknown", model, now.toISOString(), topicId);
+    }
+  }
+
+  recordTopicEvent(topicId: number, runId: number | null, kind: TopicEventKind, at: Date, detail: string | null = null): void {
+    this.db
+      .prepare("INSERT INTO topic_events(topic_id,run_id,kind,occurred_at,local_date,detail) VALUES(?,?,?,?,?,?)")
+      .run(topicId, runId, kind, at.toISOString(), localDateKey(at), detail);
+  }
+
+  getTopicPosts(topicId: number, limit = 10): TopicPostRow[] {
+    return this.db
+      .prepare(`SELECT p.tweet_id,p.canonical_url,p.author_handle,p.author_name,p.text,p.published_at,
+                       COALESCE(SUM(rp.seen_count),0) AS seen_count, MIN(p.first_seen_at) AS first_seen_at
+                FROM post_topics pt JOIN posts p ON p.tweet_id = pt.tweet_id
+                LEFT JOIN run_posts rp ON rp.tweet_id = pt.tweet_id
+                WHERE pt.topic_id = ?
+                GROUP BY p.tweet_id ORDER BY seen_count DESC, p.first_seen_at ASC LIMIT ?`)
+      .all(topicId, limit) as TopicPostRow[];
+  }
+
+  getTopicAuthors(topicId: number): string[] {
+    const rows = this.db
+      .prepare(`SELECT p.author_handle, COUNT(DISTINCT p.tweet_id) AS n FROM post_topics pt
+                JOIN posts p ON p.tweet_id = pt.tweet_id
+                WHERE pt.topic_id = ? AND p.author_handle IS NOT NULL
+                GROUP BY p.author_handle ORDER BY n DESC, p.author_handle ASC LIMIT 5`)
+      .all(topicId) as { author_handle: string; n: number }[];
+    return rows.map((row) => row.author_handle);
+  }
+
+  listTopics(options: { status?: TopicStatus; limit?: number; sinceDays?: number } = {}): TopicRow[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (options.status) { clauses.push("status=?"); params.push(options.status); }
+    if (options.sinceDays !== undefined) {
+      clauses.push("last_seen_at >= ?");
+      params.push(new Date(Date.now() - options.sinceDays * 86_400_000).toISOString());
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    return this.db
+      .prepare(`SELECT * FROM topics ${where} ORDER BY last_seen_at DESC LIMIT ?`)
+      .all(...params, options.limit ?? 40) as TopicRow[];
+  }
+
+  // ---------------------------------------------------------------------------
+  // 报告数据
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 日报数据：以“话题”为组织单位，而不是逐条帖子。
+   * 这是本工具和普通抓取脚本的根本区别——同样刷了 40 次，沉淀下来的是 1 张卡片。
+   */
+  getDailyBrief(date: string, excludePromoted: boolean): DailyBrief {
+    const validRunFilter = "(status='completed' OR (status IN ('interrupted','failed') AND unique_posts>0))";
+    const runs = this.db
+      .prepare(`SELECT * FROM capture_runs WHERE ${validRunFilter} AND date(started_at,'localtime')=? ORDER BY started_at`)
+      .all(date) as RunRow[];
+    const runIds = runs.map((run) => run.id);
+    const placeholders = runIds.map(() => "?").join(",");
+
+    const stats = {
+      runCount: runs.length,
+      uniquePosts: runIds.length
+        ? Number((this.db.prepare(`SELECT COUNT(DISTINCT tweet_id) AS n FROM run_posts WHERE run_id IN (${placeholders})`).get(...runIds) as { n: number }).n)
+        : 0,
+      globallyNewPosts: runIds.length
+        ? Number((this.db.prepare(
+            `SELECT COUNT(DISTINCT p.tweet_id) AS n FROM run_posts rp JOIN posts p USING(tweet_id)
+             WHERE rp.run_id IN (${placeholders}) AND date(p.first_seen_at,'localtime')=?`,
+          ).get(...runIds, date) as { n: number }).n)
+        : 0,
+      promotedPosts: runIds.length
+        ? Number((this.db.prepare(`SELECT COUNT(DISTINCT rp.tweet_id) AS n FROM run_posts rp JOIN posts p USING(tweet_id) WHERE rp.run_id IN (${placeholders}) AND p.is_promoted=1`).get(...runIds) as { n: number }).n)
+        : 0,
+      topicCount: 0,
+      newTopicCount: 0,
+      resurfacedTopicCount: 0,
+      surgingTopicCount: 0,
+      repeatRatio: 0,
+    };
+
+    const topicRows = runIds.length
+      ? (this.db
+          .prepare(`SELECT DISTINCT t.* FROM topics t
+                    JOIN post_topics pt ON pt.topic_id = t.id
+                    JOIN run_posts rp ON rp.tweet_id = pt.tweet_id
+                    WHERE rp.run_id IN (${placeholders})
+                    ORDER BY t.last_seen_at DESC`)
+          .all(...runIds) as TopicRow[])
+      : [];
+
+    const topics: BriefTopic[] = topicRows.map((row) => this.toBriefTopic(row, runIds, date, excludePromoted));
+    const visible = topics.filter((topic) => topic.postCount > 0 && (excludePromoted ? topic.topPosts.length > 0 : true));
+
+    stats.topicCount = visible.length;
+    stats.newTopicCount = visible.filter((topic) => topic.isNewToday).length;
+    stats.resurfacedTopicCount = visible.filter((topic) => topic.isResurfacedToday).length;
+    stats.surgingTopicCount = visible.filter((topic) => topic.isSurgingToday).length;
+    stats.repeatRatio = visible.length === 0 ? 0 : Number((stats.uniquePosts / visible.length).toFixed(2));
+
+    const previous7Days: Record<string, number> = {};
+    for (let offset = 7; offset >= 1; offset--) {
+      const key = addLocalDays(date, -offset);
+      const dayRuns = this.db
+        .prepare(`SELECT id FROM capture_runs WHERE ${validRunFilter} AND date(started_at,'localtime')=?`)
+        .all(key) as { id: number }[];
+      const ids = dayRuns.map((run) => run.id);
+      previous7Days[key] = ids.length
+        ? Number((this.db.prepare(`SELECT COUNT(DISTINCT tweet_id) AS n FROM run_posts WHERE run_id IN (${ids.map(() => "?").join(",")})`).get(...ids) as { n: number }).n)
+        : 0;
+    }
+
+    return {
+      date,
+      stats,
+      runs: runs.map((run) => ({ ...run })),
+      topics: visible,
+      recurring: visible.filter((topic) => topic.observationCount > topic.postCount),
+      previous7Days,
+    };
+  }
+
+  private toBriefTopic(row: TopicRow, runIds: number[], date: string, excludePromoted: boolean): BriefTopic {
+    const placeholders = runIds.map(() => "?").join(",");
+    const observedInWindow = runIds.length
+      ? Number(
+          (this.db
+            .prepare(`SELECT COALESCE(SUM(rp.seen_count),0) AS n FROM run_posts rp
+                      JOIN post_topics pt ON pt.tweet_id = rp.tweet_id
+                      WHERE pt.topic_id=? AND rp.run_id IN (${placeholders})`)
+            .get(row.id, ...runIds) as { n: number }).n,
+        )
+      : 0;
+
+    const promotedClause = excludePromoted ? "AND p.is_promoted = 0" : "";
+    const posts = this.db
+      .prepare(`SELECT p.tweet_id,p.canonical_url,p.author_handle,p.author_name,p.text,p.published_at,
+                       COALESCE(SUM(rp.seen_count),0) AS seen_count, MIN(p.first_seen_at) AS first_seen_at
+                FROM post_topics pt JOIN posts p ON p.tweet_id = pt.tweet_id
+                LEFT JOIN run_posts rp ON rp.tweet_id = pt.tweet_id AND rp.run_id IN (${placeholders})
+                WHERE pt.topic_id=? ${promotedClause}
+                GROUP BY p.tweet_id
+                HAVING COALESCE(SUM(rp.seen_count),0) > 0 OR ? = 1
+                ORDER BY seen_count DESC, p.first_seen_at ASC LIMIT 3`)
+      .all(...runIds, row.id, excludePromoted ? 0 : 1) as TopicPostRow[];
+
+    const card = parseCard(row.card_json);
+    // 事件表已存了本地日期，直接按 local_date 比对即可。
+    // 之前用 UTC 零点比较 occurred_at，在东八区会漏掉本地 00:00–08:00 的事件。
+    const wasQuiet = this.db
+      .prepare("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=? AND kind='resurfaced' AND local_date=?")
+      .get(row.id, date) as { n: number };
+    const surgingToday = this.db
+      .prepare("SELECT COUNT(*) AS n FROM topic_events WHERE topic_id=? AND kind='surging' AND local_date=?")
+      .get(row.id, date) as { n: number };
+
+    return {
+      id: row.id,
+      slug: row.slug,
+      title: row.title,
+      summary: row.summary,
+      card,
+      status: row.status,
+      observationCount: row.observation_count,
+      postCount: row.post_count,
+      authorCount: row.author_count,
+      firstSeenAt: row.first_seen_at,
+      lastSeenAt: row.last_seen_at,
+      observedInWindow,
+      isNewToday: row.discovered_on === date,
+      isResurfacedToday: Number(wasQuiet.n) > 0,
+      isSurgingToday: Number(surgingToday.n) > 0,
+      topPosts: posts,
+      topAuthors: this.getTopicAuthors(row.id),
+    };
+  }
+
+  /**
+   * 区间综述数据：把 [from, to] 内被观察到的所有话题聚合在一起。
+   * 与日报的区别是“跨天去重”——同一话题在 7 天里被推 200 次也只算一个话题。
+   */
+  getWindowReview(from: string, to: string, excludePromoted: boolean): WindowReview {
+    const runRows = this.db
+      .prepare(`SELECT * FROM capture_runs
+                WHERE (status='completed' OR (status IN ('interrupted','failed') AND unique_posts>0))
+                  AND date(started_at,'localtime') BETWEEN ? AND ? ORDER BY started_at`)
+      .all(from, to) as RunRow[];
+    const runIds = runRows.map((run) => run.id);
+    const placeholders = runIds.map(() => "?").join(",");
+
+    const totalPosts = runIds.length
+      ? Number((this.db.prepare(`SELECT COUNT(DISTINCT tweet_id) AS n FROM run_posts WHERE run_id IN (${placeholders})`).get(...runIds) as { n: number }).n)
+      : 0;
+
+    const topicRows = runIds.length
+      ? (this.db
+          .prepare(`SELECT DISTINCT t.* FROM topics t
+                    JOIN post_topics pt ON pt.topic_id=t.id
+                    JOIN run_posts rp ON rp.tweet_id=pt.tweet_id
+                    WHERE rp.run_id IN (${placeholders})
+                    ORDER BY t.observation_count DESC, t.last_seen_at DESC`)
+          .all(...runIds) as TopicRow[])
+      : [];
+
+    const topics = topicRows.map((row) => {
+      const windowSeen = Number(
+        (this.db
+          .prepare(`SELECT COALESCE(SUM(rp.seen_count),0) AS n FROM run_posts rp
+                    JOIN post_topics pt ON pt.tweet_id=rp.tweet_id
+                    WHERE pt.topic_id=? AND rp.run_id IN (${placeholders})`)
+          .get(row.id, ...runIds) as { n: number }).n,
+      );
+      const events = this.db
+        .prepare("SELECT kind, local_date FROM topic_events WHERE topic_id=? AND local_date BETWEEN ? AND ?")
+        .all(row.id, from, to) as { kind: string; local_date: string }[];
+      return {
+        id: row.id,
+        slug: row.slug,
+        title: row.title,
+        card: parseCard(row.card_json),
+        summary: row.summary,
+        status: row.status,
+        observationCount: row.observation_count,
+        windowObservations: windowSeen,
+        postCount: row.post_count,
+        authorCount: row.author_count,
+        firstSeenAt: row.first_seen_at,
+        lastSeenAt: row.last_seen_at,
+        isNew: events.some((event) => event.kind === "discovered"),
+        resurfaced: events.some((event) => event.kind === "resurfaced"),
+        surging: events.some((event) => event.kind === "surging"),
+        topPosts: this.getTopicPosts(row.id, 2).map((post) => ({
+          authorHandle: post.author_handle,
+          canonicalUrl: post.canonical_url,
+          text: post.text,
+          seenCount: post.seen_count,
+        })),
+      };
+    });
+
+    return {
+      from,
+      to,
+      stats: {
+        runCount: runRows.length,
+        uniquePosts: totalPosts,
+        topicCount: topics.length,
+        newTopics: topics.filter((topic) => topic.isNew).length,
+        resurfacedTopics: topics.filter((topic) => topic.resurfaced).length,
+        avgObservationsPerTopic: topics.length ? Number((topics.reduce((sum, topic) => sum + topic.windowObservations, 0) / topics.length).toFixed(2)) : 0,
+      },
+      topics: excludePromoted ? topics.filter((topic) => topic.topPosts.length > 0) : topics,
+    };
+  }
+
+  getStats(): {
+    totalPosts: number;
+    totalRuns: number;
+    totalTopics: number;
+    activeTopics: number;
+    /** 话题被推荐次数的总和（跨 run 累加），用来算真实平均值。 */
+    totalObservations: number;
+    recentRuns: RunRow[];
+    topAuthors: { author_handle: string | null; count: number }[];
+    stopReasons: { stop_reason: string; count: number }[];
+  } {
     return {
       totalPosts: (this.db.prepare("SELECT COUNT(*) n FROM posts").get() as { n: number }).n,
       totalRuns: (this.db.prepare("SELECT COUNT(*) n FROM capture_runs").get() as { n: number }).n,
+      totalTopics: (this.db.prepare("SELECT COUNT(*) n FROM topics").get() as { n: number }).n,
+      activeTopics: (this.db.prepare("SELECT COUNT(*) n FROM topics WHERE status='active'").get() as { n: number }).n,
+      totalObservations: (this.db.prepare("SELECT COALESCE(SUM(observation_count),0) n FROM topics").get() as { n: number }).n,
       recentRuns: this.db.prepare("SELECT * FROM capture_runs ORDER BY started_at DESC LIMIT 7").all() as RunRow[],
-      topAuthors: this.db.prepare("SELECT p.author_handle,COUNT(DISTINCT rp.tweet_id) count FROM run_posts rp JOIN posts p USING(tweet_id) GROUP BY p.author_handle ORDER BY count DESC LIMIT 10").all() as { author_handle: string; count: number }[],
+      topAuthors: this.db.prepare("SELECT p.author_handle,COUNT(DISTINCT rp.tweet_id) count FROM run_posts rp JOIN posts p USING(tweet_id) GROUP BY p.author_handle ORDER BY count DESC LIMIT 10").all() as { author_handle: string | null; count: number }[],
       stopReasons: this.db.prepare("SELECT stop_reason,COUNT(*) count FROM capture_runs WHERE stop_reason IS NOT NULL GROUP BY stop_reason ORDER BY count DESC").all() as { stop_reason: string; count: number }[],
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 维护操作
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 合并话题：把 sourceIds 的帖子与锚点并入 targetId，然后删除源话题。
+   *
+   * 存在的理由：确定性聚类只认词面，跨语言（"Starship" vs "星舰"）无法自动合并。
+   * 与其硬编码双语词典，不如让用户手动合并一次——锚点合并后，以后两条语言线
+   * 的帖子都会自动挂到同一个话题上，等于从一次纠正里学习。
+   */
+  mergeTopics(targetId: number, sourceIds: number[], now = new Date()): number {
+    if (this.getTopic(targetId) === null) return 0;
+    const sources = [...new Set(sourceIds)].filter((id) => id !== targetId && this.getTopic(id) !== null);
+    if (!sources.length) return 0;
+    let moved = 0;
+    const tx = this.db.transaction(() => {
+      for (const sourceId of sources) {
+        const result = this.db
+          .prepare("UPDATE post_topics SET topic_id=?, method='manual', assigned_at=? WHERE topic_id=?")
+          .run(targetId, now.toISOString(), sourceId);
+        moved += result.changes;
+        // 源话题的锚点全部并入目标，未来两种表述都能命中。
+        this.db
+          .prepare(`INSERT INTO topic_anchors(topic_id,term,weight,kind)
+                    SELECT ?, term, weight, kind FROM topic_anchors WHERE topic_id=?
+                    ON CONFLICT(topic_id,term) DO UPDATE SET weight=MAX(topic_anchors.weight, excluded.weight)`)
+          .run(targetId, sourceId);
+        this.db.prepare("UPDATE topic_events SET topic_id=? WHERE topic_id=?").run(targetId, sourceId);
+        this.db.prepare("DELETE FROM topic_anchors WHERE topic_id=?").run(sourceId);
+        this.db.prepare("DELETE FROM topics WHERE id=?").run(sourceId);
+      }
+    });
+    tx();
+    this.retitleTopic(targetId);
+    this.refreshTopicStats(targetId, now);
+    this.db
+      .prepare("INSERT INTO topic_events(topic_id,run_id,kind,occurred_at,local_date,detail) VALUES(?,NULL,'discovered',?,?,?)")
+      .run(targetId, now.toISOString(), localDateKey(now), `手动合并了 ${sources.length} 个话题`);
+    return moved;
+  }
+
+  /** 清空话题归属，用于算法调整后重新聚类。帖子、run、历史观察全部保留。 */
+  resetClusters(rebuildTerms: boolean): void {
+    const tx = this.db.transaction(() => {
+      this.db.exec("DELETE FROM topic_events; DELETE FROM post_topics; DELETE FROM topic_anchors; DELETE FROM topics;");
+      if (rebuildTerms) this.db.exec("DELETE FROM post_terms;");
+    });
+    tx();
+  }
+
+  getAllPosts(): ExtractedPost[] {
+    const rows = this.db.prepare("SELECT * FROM posts ORDER BY first_seen_at").all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      tweetId: String(row.tweet_id),
+      authorHandle: row.author_handle as string | null,
+      authorName: row.author_name as string | null,
+      text: row.text as string | null,
+      canonicalUrl: String(row.canonical_url),
+      publishedAt: row.published_at as string | null,
+      isReply: Boolean(row.is_reply),
+      isRepost: Boolean(row.is_repost),
+      isQuote: Boolean(row.is_quote),
+      isPromoted: Boolean(row.is_promoted),
+      hasImage: Boolean(row.has_image),
+      hasVideo: Boolean(row.has_video),
+    }));
+  }
+
+  recordReport(kind: "daily" | "weekly" | "topic", subject: string, date: string, path: string, now = new Date()): void {
+    this.db
+      .prepare(`INSERT INTO reports(kind,subject,local_date,path,created_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(kind,subject) DO UPDATE SET path=excluded.path,local_date=excluded.local_date,created_at=excluded.created_at`)
+      .run(kind, subject, date, path, now.toISOString());
+  }
+
+  listReports(limit = 20): { kind: string; subject: string; local_date: string; path: string }[] {
+    return this.db.prepare("SELECT kind,subject,local_date,path FROM reports ORDER BY created_at DESC LIMIT ?").all(limit) as {
+      kind: string; subject: string; local_date: string; path: string;
+    }[];
+  }
+}
+
+/** 取帖子首句作为兜底标题；超长时截断，保证表格/列表里不换行炸开。 */
+function firstSentence(text: string, limit = 28): string {
+  const flat = text.replace(/https?:\/\/\S+/g, " ").replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  const cut = flat.split(/[。！？\n]|[.!?](?=\s|$)/).map((part) => part.trim()).find(Boolean) ?? flat;
+  return cut.length <= limit ? cut : `${cut.slice(0, limit)}…`;
+}
+
+function parseCard(raw: string | null): TopicCard | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as TopicCard;
+    return parsed && typeof parsed.whatItIs === "string" ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
 interface RunRow { id: number; status: string; stop_reason: string | null; unique_posts: number; started_at: string; [key: string]: unknown }
-export interface DigestPost extends StoredPost { isPromoted: boolean }
-export interface DigestInput {
-  date: string;
-  captureStats: { runCount: number; uniquePosts: number; globallyNewPosts: number; promotedPosts: number };
-  posts: DigestPost[];
-  previous7Days: Record<string, number>;
-  runs: { status: string; stopReason: string | null; uniquePosts: number }[];
+export { dateKeyForIso };
+
+export interface WindowReviewTopic {
+  id: number;
+  slug: string;
+  title: string;
+  card: TopicCard | null;
+  summary: string | null;
+  status: TopicStatus;
+  observationCount: number;
+  windowObservations: number;
+  postCount: number;
+  authorCount: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  isNew: boolean;
+  resurfaced: boolean;
+  surging: boolean;
+  topPosts: { authorHandle: string | null; canonicalUrl: string; text: string | null; seenCount: number }[];
 }
 
-function mapDigestPost(row: Record<string, unknown>): DigestPost {
-  return {
-    tweetId: String(row.tweet_id), authorHandle: row.author_handle as string | null, authorName: row.author_name as string | null,
-    text: row.text as string | null, canonicalUrl: String(row.canonical_url), publishedAt: row.published_at as string | null,
-    isReply: Boolean(row.is_reply), isRepost: Boolean(row.is_repost), isQuote: Boolean(row.is_quote), isPromoted: Boolean(row.is_promoted),
-    hasImage: Boolean(row.has_image), hasVideo: Boolean(row.has_video), firstSeenAt: String(row.first_seen_at), lastSeenAt: String(row.last_seen_at),
-    dailySeenCount: Number(row.daily_seen_count ?? 1),
+export interface WindowReview {
+  from: string;
+  to: string;
+  stats: {
+    runCount: number;
+    uniquePosts: number;
+    topicCount: number;
+    newTopics: number;
+    resurfacedTopics: number;
+    avgObservationsPerTopic: number;
   };
+  topics: WindowReviewTopic[];
 }

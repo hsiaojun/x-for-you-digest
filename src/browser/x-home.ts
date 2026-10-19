@@ -29,6 +29,22 @@ export function isForYouTabLabel(value: string): boolean {
   return FOR_YOU_LABELS.has(normalized);
 }
 
+/**
+ * X 是单页应用：domcontentloaded 只保证 HTML 解析完，不保证信息流（文章或时间线 tab）
+ * 已经渲染。若在此之后立刻判定 page_failure，会把“还没渲染出来”误报成“页面坏了”。
+ * 这里轮询等待时间线出现，超时（或页面崩溃）才判定失败。
+ */
+export async function waitForTimelineRender(page: Page, timeoutMs: number): Promise<boolean> {
+  try {
+    await page.waitForFunction(() => {
+      return document.querySelectorAll("article").length > 0 || document.querySelectorAll('[role="tab"]').length > 0;
+    }, undefined, { timeout: timeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function goToForYou(page: Page): Promise<boolean> {
   const tabs = page.locator('[role="tab"]');
   const count = await tabs.count();

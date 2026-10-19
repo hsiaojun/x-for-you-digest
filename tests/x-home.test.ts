@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Page } from "playwright";
-import { detectStopCondition, goToForYou, isForYouTabLabel } from "../src/browser/x-home.js";
+import { detectStopCondition, goToForYou, isForYouTabLabel, waitForTimelineRender } from "../src/browser/x-home.js";
 
 function pageAt(url: string): Page {
   // Only the URL is needed; these paths return before any DOM access.
@@ -78,5 +78,21 @@ describe("For You tab selection", () => {
   it("falls back to existing articles when no For you tab is found", async () => {
     expect(await goToForYou(fakePage([{ text: "Following" }], 3))).toBe(true);
     expect(await goToForYou(fakePage([{ text: "Following" }], 0))).toBe(false);
+  });
+});
+
+describe("timeline render wait (SPA race guard)", () => {
+  it("resolves true when waitForFunction returns without throwing", async () => {
+    const page = {
+      waitForFunction: async () => { /* resolves when timeline is present */ },
+    } as unknown as Page;
+    expect(await waitForTimelineRender(page, 1000)).toBe(true);
+  });
+
+  it("returns false when the timeline never renders within the timeout", async () => {
+    const page = {
+      waitForFunction: async () => { throw new Error("timeout"); },
+    } as unknown as Page;
+    expect(await waitForTimelineRender(page, 1)).toBe(false);
   });
 });

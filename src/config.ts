@@ -2,6 +2,43 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 
+const CliHarnessSchema = z.object({
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  command: z.string().min(1),
+  /** argv 模板。含 `{prompt}` 时提示词作为参数传入，否则走 stdin。 */
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).optional(),
+  model: z.string().optional(),
+  timeoutMs: z.number().int().positive().optional(),
+});
+
+const HttpSchema = z.object({
+  name: z.string().min(1).default("openai-compatible"),
+  enabled: z.boolean().default(false),
+  baseUrl: z.string().min(1),
+  model: z.string().min(1),
+  /** API key 只从环境变量读取；配置里写变量名，绝不写值。 */
+  apiKeyEnv: z.string().optional(),
+  timeoutMs: z.number().int().positive().optional(),
+  temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().positive().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+});
+
+export const LlmSchema = z.object({
+  /** auto = 按顺序探测；也可显式指定某个 harness/http 的 name。 */
+  provider: z.string().min(1).default("auto"),
+  model: z.string().min(1).default("default"),
+  timeoutMs: z.number().int().positive().default(180_000),
+  cliHarnesses: z.array(CliHarnessSchema).default([]),
+  http: HttpSchema,
+});
+
+export type LlmConfig = z.infer<typeof LlmSchema>;
+export type CliHarnessConfig = z.infer<typeof CliHarnessSchema>;
+export type HttpLlmConfig = z.infer<typeof HttpSchema>;
+
 const ConfigSchema = z.object({
   targetUniquePosts: z.number().int().positive(),
   maxScrolls: z.number().int().positive(),
@@ -9,10 +46,17 @@ const ConfigSchema = z.object({
   staleScrollLimit: z.number().int().positive(),
   scrollViewportRatio: z.number().positive().max(1),
   waitAfterScrollMs: z.number().int().nonnegative(),
+  /** 进入主页后等待信息流（文章或时间线 tab）渲染的超时，单位毫秒。给 X 单页应用留出启动时间。 */
+  renderWaitMs: z.number().int().positive().default(30_000),
   headless: z.boolean(),
   excludePromotedFromDigest: z.boolean(),
   databasePath: z.string().min(1),
   browserProfilePath: z.string().min(1),
+  /**
+   * LLM 后端配置。项目不绑定任何 agent harness：Codex 只是默认预设之一，
+   * 也可以用 DeepSeek / OpenAI 兼容 HTTP、Ollama、LM Studio 或任意本地 CLI。
+   */
+  llm: LlmSchema.optional(),
 });
 
 export type AppConfig = z.infer<typeof ConfigSchema>;
@@ -22,3 +66,5 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const base: unknown = JSON.parse(readFileSync(path, "utf8"));
   return ConfigSchema.parse({ ...base as object, ...overrides });
 }
+
+export { ConfigSchema, CliHarnessSchema, HttpSchema };

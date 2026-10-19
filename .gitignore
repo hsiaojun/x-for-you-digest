@@ -1,10 +1,32 @@
+# 依赖与构建产物
 node_modules/
 dist/
+
+# 运行时状态（含敏感内容，绝不提交）
+# data/ 保存 X 登录 Cookie 的浏览器 Profile 与本地 SQLite 数据库
 data/
 logs/
 tmp/
-reports/
+
+# 生成的报告（锚定 /reports/，避免误伤 src/reports/）
+/reports/
+
+# 数据库文件
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# 敏感凭据文件（绝不提交，值只走环境变量）
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+secrets*
+*.token
+
+# 系统 / 编辑器
 .DS_Store
+.vscode/

@@ -5,8 +5,37 @@
   "staleScrollLimit": 8,
   "scrollViewportRatio": 0.82,
   "waitAfterScrollMs": 1800,
+  "renderWaitMs": 30000,
   "headless": false,
   "excludePromotedFromDigest": true,
   "databasePath": "data/x.sqlite",
-  "browserProfilePath": "data/browser-profile"
+  "browserProfilePath": "data/browser-profile",
+  "llm": {
+    "provider": "auto",
+    "model": "default",
+    "timeoutMs": 180000,
+    "cliHarnesses": [
+      {
+        "name": "codex",
+        "enabled": true,
+        "command": "codex",
+        "args": [
+          "exec",
+          "--sandbox",
+          "read-only",
+          "--skip-git-repo-check",
+          "-"
+        ]
+      }
+    ],
+    "http": {
+      "name": "deepseek",
+      "enabled": false,
+      "baseUrl": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "temperature": 0.2,
+      "maxTokens": 2000
+    }
+  }
 }

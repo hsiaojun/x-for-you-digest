@@ -1,21 +1,59 @@
 import type { AppConfig } from "../config.js";
 import { capture, type CaptureResult } from "./capture.js";
-import { createDigest, type DigestResult } from "./digest.js";
+import { enrichTopics, type EnrichReport } from "./enrich.js";
+import { createDailyBrief, type BriefResult } from "./brief.js";
 import { openDatabase } from "../db/index.js";
 import { Repository } from "../db/repository.js";
 import { localDateKey } from "../utils/time.js";
 
-export interface DailyResult { capture: CaptureResult; digest: DigestResult | null }
+export interface DailyResult {
+  capture: CaptureResult;
+  brief: BriefResult | null;
+  enrich: EnrichReport | null;
+}
 
-export async function runDaily(config: AppConfig, options: { date?: string; targetUniquePosts?: number; maxScrolls?: number; maxDurationMinutes?: number } = {}): Promise<DailyResult> {
+/**
+ * 每日流程：采集 → 沉淀 → 简报。
+ *
+ * 顺序有讲究：简报必须在 enrich 之后生成，否则当天新话题的卡片还是空的。
+ * 但 enrich 失败不影响简报——简报有确定性兜底文案，每天必有一份可读产出。
+ */
+export async function runDaily(
+  config: AppConfig,
+  options: {
+    date?: string;
+    targetUniquePosts?: number;
+    maxScrolls?: number;
+    maxDurationMinutes?: number;
+    skipEnrich?: boolean;
+    enrichLimit?: number;
+  } = {},
+): Promise<DailyResult> {
   const captureResult = await capture(config, options);
-  const db = openDatabase(config.databasePath);
-  let validPosts = 0;
-  try {
-    const run = new Repository(db).getRun(captureResult.runId);
-    validPosts = Number(run?.unique_posts ?? 0);
-  } finally { db.close(); }
   const date = options.date ?? localDateKey();
-  const digest = validPosts > 0 ? await createDigest(config, date) : null;
-  return { capture: captureResult, digest };
+
+  let validPosts = 0;
+  const db = openDatabase(config.databasePath);
+  try {
+    validPosts = Number(new Repository(db).getRun(captureResult.runId)?.unique_posts ?? 0);
+  } finally {
+    db.close();
+  }
+  if (validPosts === 0) return { capture: captureResult, brief: null, enrich: null };
+
+  let enrich: EnrichReport | null = null;
+  if (!options.skipEnrich) {
+    const enrichDb = openDatabase(config.databasePath);
+    try {
+      enrich = await enrichTopics(new Repository(enrichDb), config, {
+        topicIds: captureResult.topics.topicIds,
+        limit: options.enrichLimit ?? 20,
+      });
+    } finally {
+      enrichDb.close();
+    }
+  }
+
+  const brief = createDailyBrief(config, date);
+  return { capture: captureResult, brief, enrich };
 }
