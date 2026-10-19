@@ -8,6 +8,7 @@
   "renderWaitMs": 30000,
   "headless": false,
   "excludePromotedFromDigest": true,
+  "maxPostAgeHours": 24,
   "databasePath": "data/x.sqlite",
   "browserProfilePath": "data/browser-profile",
   "llm": {

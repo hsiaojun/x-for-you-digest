@@ -50,6 +50,12 @@ const ConfigSchema = z.object({
   renderWaitMs: z.number().int().positive().default(30_000),
   headless: z.boolean(),
   excludePromotedFromDigest: z.boolean(),
+  /**
+   * 只保留发布时间在此窗口内的帖子（单位小时）；0 表示关闭过滤。
+   * For You 信息流会回溯到几天前的帖子，不设上限时「昨天发布、今天才看到」
+   * 的内容会被当成今天的新发现沉淀成话题。判据用帖子的 published_at。
+   */
+  maxPostAgeHours: z.number().nonnegative().default(24),
   databasePath: z.string().min(1),
   browserProfilePath: z.string().min(1),
   /**

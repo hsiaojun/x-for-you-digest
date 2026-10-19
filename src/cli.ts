@@ -244,6 +244,9 @@ program
 dateOption(captureOptions(program.command("daily").description("采集 → 归并话题 → 生成卡片 → 渲染当天简报"))).action(async (options) => {
   const result = await runDaily(loadConfig(), { ...runOverrides(options), date: options.date });
   console.log(`采集结束：${result.capture.stopReason}`);
+  if (result.capture.skippedStalePosts > 0) {
+    console.log(`旧帖过滤：跳过 ${result.capture.skippedStalePosts} 条发布时间超过 ${loadConfig().maxPostAgeHours} 小时的帖子`);
+  }
   const topics = result.capture.topics;
   console.log(`话题归并：${topics.topicIds.length} 个话题（新增 ${topics.newTopics}，重新活跃 ${topics.resurfaced}）`);
   if (result.enrich) console.log(`卡片归纳：更新 ${result.enrich.updated}，跳过 ${result.enrich.skipped}，失败 ${result.enrich.failed}`);

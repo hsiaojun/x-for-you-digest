@@ -108,6 +108,7 @@ npm run capture -- --target 100 --max-scrolls 40 --max-duration 5
 - 连续 `staleScrollLimit`（默认 8）轮没有新的 Post ID 时以 `stale_feed` 停止。
 - 每次向下滚动约 0.82 个视口，等待 1.8 秒后继续；参数可在配置中调整。
 - **采集过程中就完成话题归并**：每轮读到的帖子立刻写库并归入话题。因此 `Ctrl+C` 中断时，已经看到的帖子也已经沉淀，不会白看。
+- **按发布时间过滤陈帖**（`maxPostAgeHours`，默认 24 小时）：For You 不是严格按时间排序的，滚得深了会回溯到几天前的帖子。本项判据是帖子的 `published_at`（X 自己渲染的发布时间），不是“我看到它的时刻”——后者永远等于采集时刻，过滤不了任何东西。被跳过的帖子不写库、不归并，只在日志里计数。
 - 采集中按 `Ctrl+C` 会关闭浏览器、释放 Profile 锁，并把本次 run 标记为 `interrupted`。
 - 命令最后输出一段 JSON 结果，采集失败（`failed`）时退出码为 1：
 
@@ -505,6 +506,7 @@ npm run llm     # 看配置与结论，不发请求
 | `scrollViewportRatio` | `0.82` | 每次滚动距离（视口比例） |
 | `waitAfterScrollMs` | `1800` | 每轮滚动后的等待时间（毫秒） |
 | `renderWaitMs` | `30000` | 进入主页后等待信息流渲染的超时（毫秒）；X 是单页应用，`domcontentloaded` 回来时信息流常未挂上 DOM，给足启动时间可避免把「渲染慢」误报成 `page_failure` |
+| `maxPostAgeHours` | `24` | 只保留发布时间在此窗口内的帖子；`0` 关闭过滤。For You 会回溯到几天前的帖子，不设上限时「昨天发布、今天才看到」的内容会被当成今天的新发现沉淀成话题，简报里混进旧闻 |
 | `headless` | `false` | 采集是否无头运行；`login` 始终打开窗口 |
 | `excludePromotedFromDigest` | `true` | 简报与综述正文是否排除广告；被排除后，只有广告帖子的话题不会在正文中出现 |
 | `databasePath` | `data/x.sqlite` | SQLite 路径 |

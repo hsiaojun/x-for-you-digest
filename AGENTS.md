@@ -59,6 +59,8 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
 - `src/domain/` — pure logic:
   - `capture-run.ts` — stop reasons, limits, stale counter, status mapping.
   - `post.ts` — post shape.
+  - `post-age.ts` — publish-age filter (`isStalePost`, `partitionByAge`,
+    `maxAgeMsFromHours`) driven by `maxPostAgeHours`. Pure, `now` is injected. No I/O.
   - `terms.ts` — keyword extraction (tags, units, latin/version words, CJK whole-run/slice
     plus n-grams, stop words, boundary characters), term kinds, and the "strong term" set
     (whole words that may represent an entity on their own). No I/O.
@@ -189,6 +191,10 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
 - Unique-per-run and globally-new counts are separate; never conflate them.
 - Limits are checked after each scroll. `staleScrollLimit` counts scroll rounds without new
   tweet IDs and resets when new IDs appear.
+- Capture drops posts older than `maxPostAgeHours` (default 24h, `0` disables) before writing
+  them. The age test uses the post's own `published_at` — never `first_seen_at`, which equals
+  the capture moment and would filter nothing. Missing/unparseable/future timestamps are
+  kept, never dropped. Skipped posts are counted (`skippedStalePosts`) but never persisted.
 - Capture stops immediately (no retry) on `login_required`, `challenge`, `rate_limited`, or
   `page_failure`.
 - Login and capture share `data/browser-profile.lock`. Login also refuses to start when

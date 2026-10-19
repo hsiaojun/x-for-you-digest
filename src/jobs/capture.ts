@@ -10,6 +10,7 @@ import { scrollFeed } from "../browser/scroller.js";
 import type { CaptureState, StopReason } from "../domain/capture-run.js";
 import { captureStatusFor, nextStaleCount, stopReasonFor } from "../domain/capture-run.js";
 import type { ExtractedPost } from "../domain/post.js";
+import { maxAgeMsFromHours, partitionByAge } from "../domain/post-age.js";
 import type { ClusterResult } from "./cluster.js";
 import { clusterTopics } from "./cluster.js";
 import { openDatabase } from "../db/index.js";
@@ -23,6 +24,8 @@ export interface CaptureResult {
   uniquePosts: number;
   globallyNewPosts: number;
   scrollCount: number;
+  /** 因发布时间过旧而被跳过的帖子总数（不写库，只计数）。 */
+  skippedStalePosts: number;
   topics: ClusterResult;
 }
 
@@ -45,6 +48,10 @@ export async function capture(
   let stopReason: StopReason = "page_failure";
   let uniquePosts = 0;
   let globallyNewPosts = 0;
+  let skippedStalePosts = 0;
+  // For You 会回溯到几天前的帖子；不设上限时「昨天发布、今天才看到」的内容
+  // 会被当成今天的新发现沉淀成话题，简报里混进一批旧闻。
+  const maxPostAgeMs = maxAgeMsFromHours(settings.maxPostAgeHours);
 
   // 话题归并是“采集的一部分”，不是采集后的独立步骤：
   // Ctrl+C 中断时，已经看到的帖子也必须沉淀成话题，否则这批数据就白看了。
@@ -92,18 +99,20 @@ export async function capture(
       let extracted;
       try { extracted = await extractPosts(page); }
       catch (error) { throw new Error(`读取当前信息流 DOM 失败：${errorMessage(error)}`); }
+      const { fresh, stale } = partitionByAge(extracted, maxPostAgeMs, Date.now());
+      skippedStalePosts += stale.length;
       let newInThisScroll = 0;
-      for (const [position, post] of extracted.entries()) {
+      for (const [position, post] of fresh.entries()) {
         const result = repository.recordPost(runId, post, scrollCount, position + 1);
         uniquePosts = result.uniquePosts;
         if (result.isNewGlobal) globallyNewPosts++;
         if (result.isNewInRun) newInThisScroll++;
       }
-      clusterBatch(extracted);
+      clusterBatch(fresh);
       staleScrolls = nextStaleCount(staleScrolls, newInThisScroll > 0);
       const state: CaptureState = { uniquePosts, scrollCount, elapsedMs: Date.now() - startedAt, staleScrolls };
       const reason = stopReasonFor(state, settings);
-      log(`run=${runId} scroll=${scrollCount} visible=${extracted.length} new_run=${newInThisScroll} unique_run=${uniquePosts} new_global=${globallyNewPosts} stale=${staleScrolls} elapsed=${Math.floor(state.elapsedMs / 1000)}s`);
+      log(`run=${runId} scroll=${scrollCount} visible=${extracted.length} kept=${fresh.length} skipped_stale=${stale.length} new_run=${newInThisScroll} unique_run=${uniquePosts} new_global=${globallyNewPosts} stale=${staleScrolls} elapsed=${Math.floor(state.elapsedMs / 1000)}s`);
       if (reason) { stopReason = reason; finished = true; break; }
       await scrollFeed(page, settings.scrollViewportRatio);
       scrollCount++;
@@ -111,14 +120,14 @@ export async function capture(
     }
     const status = captureStatusFor(stopReason);
     repository.finishRun(runId, status, stopReason, scrollCount);
-    const result = { runId, status, stopReason, uniquePosts, globallyNewPosts, scrollCount, topics } as const;
-    log(`run=${runId} status=${status} stop_reason=${stopReason} unique_posts=${uniquePosts} globally_new_posts=${globallyNewPosts} scroll_count=${scrollCount} topics=${topics.topicIds.length} new_topics=${topics.newTopics} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s`);
+    const result = { runId, status, stopReason, uniquePosts, globallyNewPosts, scrollCount, skippedStalePosts, topics } as const;
+    log(`run=${runId} status=${status} stop_reason=${stopReason} unique_posts=${uniquePosts} globally_new_posts=${globallyNewPosts} skipped_stale_posts=${skippedStalePosts} scroll_count=${scrollCount} topics=${topics.topicIds.length} new_topics=${topics.newTopics} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s`);
     return result;
   } catch (error) {
     const reason = interrupted ? "interrupted" : stopReason === "page_failure" ? "page_failure" : stopReason;
     repository.finishRun(runId, interrupted ? "interrupted" : "failed", reason, scrollCount, safeError(error));
     log(`run=${runId} status=${interrupted ? "interrupted" : "failed"} stop_reason=${reason} error=${safeError(error)}`);
-    return { runId, status: interrupted ? "interrupted" : "failed", stopReason: reason, uniquePosts, globallyNewPosts, scrollCount, topics };
+    return { runId, status: interrupted ? "interrupted" : "failed", stopReason: reason, uniquePosts, globallyNewPosts, scrollCount, skippedStalePosts, topics };
   } finally {
     process.removeListener("SIGINT", onInterrupt);
     await closeContext(context);
