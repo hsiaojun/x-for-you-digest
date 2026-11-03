@@ -10,6 +10,7 @@ export const RUN_SCRIPTS: ReadonlyArray<RunScript> = [
   { script: "npm run login", meaning: "打开专用浏览器，由本人手工登录 X" },
   { script: "npm run capture", meaning: "有限量读取 For You，并把帖子归并进话题库" },
   { script: "npm run daily", meaning: "采集 → 归并话题 → 归纳卡片 → 渲染当天简报" },
+  { script: "npm run web", meaning: "启动本地网页版：点按钮采集、按类浏览、查看原始链接、划词解释、拆分/反馈、主题追问与汇总" },
   { script: "npm run brief", meaning: "从话题库渲染当天的中文简报（不访问 X，不需要 LLM）" },
   { script: "npm run enrich", meaning: "用配置的 LLM 后端把话题归纳成卡片（是什么 / 为什么 / 关键事实）" },
   { script: "npm run review", meaning: "用配置的 LLM 后端生成区间综述（默认最近 7 天）" },

@@ -14,6 +14,8 @@
     "capture": "node dist/cli.js capture",
     "predaily": "npm run build",
     "daily": "node dist/cli.js daily",
+    "preweb": "npm run build",
+    "web": "node dist/cli.js web",
     "prebrief": "npm run build",
     "brief": "node dist/cli.js brief",
     "preenrich": "npm run build",

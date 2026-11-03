@@ -44,6 +44,13 @@ const ConfigSchema = z.object({
   maxScrolls: z.number().int().positive(),
   maxDurationMinutes: z.number().positive(),
   staleScrollLimit: z.number().int().positive(),
+  /**
+   * 自适应停止：单轮新增全局帖子数 <= 该值即视为“低产轮”，
+   * 连续 staleScrollLimit 个低产轮就停（复用 stale_feed 停止原因）。
+   * 默认 0 等于旧行为（只有完全无新增才算 stale）；设为 1 可避免“每轮只挤出一条、
+   * 却硬滚到 maxScrolls”的浪费。
+   */
+  staleNewIdThreshold: z.number().int().nonnegative().default(0),
   scrollViewportRatio: z.number().positive().max(1),
   waitAfterScrollMs: z.number().int().nonnegative(),
   /** 进入主页后等待信息流（文章或时间线 tab）渲染的超时，单位毫秒。给 X 单页应用留出启动时间。 */

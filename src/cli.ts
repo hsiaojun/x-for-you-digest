@@ -19,6 +19,7 @@ import { localDateKey } from "./utils/time.js";
 import { defaultLlmConfig, resolveProvider } from "./llm/index.js";
 import type { LlmConfig } from "./config.js";
 import { renderRunHelp } from "./help.js";
+import { startWeb } from "./web/server.js";
 
 const program = new Command();
 program.name("x-for-you-digest").description("把 X For You 推荐流沉淀成本地话题库，并产出中文简报").showHelpAfterError();
@@ -254,6 +255,21 @@ dateOption(captureOptions(program.command("daily").description("采集 → 归�
   reportStopHint(result.capture.stopReason);
   if (result.capture.status === "failed") process.exitCode = 1;
 });
+
+program
+  .command("web")
+  .description("启动本地网页版：点按钮采集、按类浏览、查看原始链接与汇总")
+  .option("--port <port>", "监听端口（默认 4317；被占用会自动往后找）")
+  .option("--no-open", "启动后不自动打开浏览器")
+  .action(async (options: { port?: string; open?: boolean }) => {
+    try {
+      const port = options.port ? positiveInteger(options.port, "--port") : undefined;
+      await startWeb({ port, open: options.open !== false });
+    } catch (error) {
+      console.error(`[错误] ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+  });
 
 program
   .command("llm")

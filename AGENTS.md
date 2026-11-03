@@ -80,9 +80,35 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
   - `index.ts` — `resolveProvider(config.llm)`: explicit `provider` name, or `auto` probing in
     order. Returns `null` (never throws) when nothing is usable.
 - `src/config.ts` — zod-validated `config/default.json`, including the optional `llm` section.
+- `src/web/` — optional local web UI wrapping the pipeline. `view.ts` is a pure view-model
+  (category grouping + deterministic summary, no I/O); `page.ts` is the single-page HTML
+  (inline CSS/vanilla JS, no build step); `server.ts` is a loopback-only `node:http` server
+  (`127.0.0.1`, default port 4317) exposing `/api/state`, `/api/topic/:id`,
+  `/api/capture`, `/api/capture/status` (progress polling), `/api/summary`,
+  `/api/tweet/:id/analyze`, `/api/explain`, `/api/research-links`, and
+  `/api/topic/:id/(split|feedback|ask)`. It only calls existing jobs (`runDaily`,
+  `analyzeTweetComments`, `explainTerm`, `askAboutTopic`) and `Repository`; it must not
+  duplicate SQL, add network calls, or loosen any safety invariant. Post text is untrusted:
+  the page escapes everything before rendering. `buildResearchLinks` (in `view.ts`) only
+  produces deep links to ChatGPT/谷歌/Perplexity/Gemini; the tool never automates those sites.
+- On-demand reply reading + summarization (web 「分析评论」 only):
+  - `src/browser/tweet-replies.ts` — `readTweetReplies` opens one tweet's detail page through
+    the same persistent context and profile lock, reads at most `maxReplies` (50) replies over
+    at most `maxScrolls` (3) scrolls, and stops immediately on
+    `login_required`/`challenge`/`rate_limited`. It never posts/likes/replies/reposts/follows
+    and never retries; `repliesFromPosts` is the pure reducer.
+  - `src/jobs/tweet-summary.ts` — `analyzeTweetComments` reads replies, prompts the configured
+    backend (`resolveProvider`), caches the result in `tweet_summaries` by `tweet_id`, and
+    degrades to raw replies when no backend is available. It never runs from capture/daily.
+- `src/jobs/explain.ts` — `explainTerm` (划词解释: caches in `concept_notes` by
+  `normalizeTermKey`) and `askAboutTopic` (主题追问: answers from the topic's posts). Both go
+  through `resolveProvider`, degrade with a clear error when no backend exists, and never run
+  from capture/daily. Prompts live in `prompts/explain-term.md` / `prompts/topic-answer.md`;
+  selected text and post bodies are untrusted and must stay quarantined in the prompt.
 - `src/cli.ts` — commander commands, user-facing output, exit codes.
 - `src/utils/` — logger (local-date log files), time (local date keys), URL parsing.
-- `prompts/topic-card.md`, `prompts/weekly-digest.md` — the only prompts read at runtime.
+- `prompts/topic-card.md`, `prompts/weekly-digest.md`, `prompts/tweet-comments.md`,
+  `prompts/explain-term.md`, `prompts/topic-answer.md` — the only prompts read at runtime.
   `prompts/daily-digest.md` is gone: the per-post digest no longer exists, and the brief is
   rendered deterministically, so it must not grow a prompt again.
 - `tests/` — vitest suites; no network and no real user profile.
@@ -136,6 +162,11 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
     local search index. FTS5 is deliberately not used (CJK tokenization is uncontrollable).
   - `reports` — index of generated reports: `kind` is `daily` / `weekly` / `topic`, unique on
     `(kind, subject)`.
+- On-demand caches/tables (web only, not part of daily): `tweet_summaries` (per-tweet reply
+  summary, `tweet_id` PK, cascade on `posts` delete), `concept_notes` (per-term explanation,
+  `term_key` PK), `topic_feedback` (`topic_id`, `kind` in `good`/`mixed`). `splitTopic` moves
+  selected `post_topics` rows into a new topic (deleting the source if it becomes empty) and
+  never rewrites observations.
 - `observation_count` and `post_count` are different things and must never be conflated:
   - `post_count` = distinct posts assigned to the topic.
   - `observation_count` = sum of `run_posts.seen_count` across all runs, i.e. how many times
@@ -191,6 +222,10 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
 - Unique-per-run and globally-new counts are separate; never conflate them.
 - Limits are checked after each scroll. `staleScrollLimit` counts scroll rounds without new
   tweet IDs and resets when new IDs appear.
+- Adaptive stop: a scroll whose new-ID count is `<= staleNewIdThreshold` counts as low yield
+  (`isLowYieldScroll`), so consecutive low-yield rounds trip `stale_feed` earlier than
+  `maxScrolls`. `capture` exposes `CaptureHooks.onProgress` (uniquePosts/scrollCount/elapsedMs/
+  staleScrolls) for the web progress bar; capture itself still makes no LLM/network calls.
 - Capture drops posts older than `maxPostAgeHours` (default 24h, `0` disables) before writing
   them. The age test uses the post's own `published_at` — never `first_seen_at`, which equals
   the capture moment and would filter nothing. Missing/unparseable/future timestamps are
@@ -226,6 +261,15 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
   and anchors into the target and deleting the sources.
 - `npm run recluster -- [--rebuild-terms]` — reset topic assignments and re-cluster all posts.
 - `npm run daily -- [capture options] [--date YYYY-MM-DD]` — capture -> enrich -> brief.
+- `npm run web -- [--port N] [--no-open]` — start the loopback-only local web UI (default
+  `http://127.0.0.1:4317`); the page triggers capture via `runDaily`, groups the day's brief
+  by category, shows topic detail with original post links, and renders the deterministic
+  summary. Its 「分析评论」 button additionally calls `analyzeTweetComments`, which opens that
+  one tweet read-only and summarizes its replies via the configured backend — an explicit,
+  user-initiated X read that is never part of capture/daily and never retries. The page also
+  offers 划词解释 (`/api/explain`), 外链研究 (`/api/research-links`), 话题拆分/反馈
+  (`/api/topic/:id/split|feedback`) and 主题追问 (`/api/topic/:id/ask`); all are user-initiated
+  and read-only.
 - `npm run doctor` — local environment, schema, browser, profile, LLM backend and login-state
   checks; never opens X, but may initialize `data/` and the SQLite schema.
 - `npm run stats` — local database and topic-library summary.

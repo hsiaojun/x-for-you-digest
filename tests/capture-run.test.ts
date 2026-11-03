@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { captureStatusFor, nextStaleCount, stopReasonFor, type CaptureLimits, type StopReason } from "../src/domain/capture-run.js";
+import { captureStatusFor, isLowYieldScroll, nextStaleCount, stopReasonFor, type CaptureLimits, type StopReason } from "../src/domain/capture-run.js";
 
 const limits: CaptureLimits = { targetUniquePosts: 200, maxScrolls: 80, maxDurationMinutes: 10, staleScrollLimit: 8 };
 
@@ -34,5 +34,14 @@ describe("capture run status", () => {
     ["interrupted", "interrupted"],
   ] as const)("maps %s to %s", (stopReason: StopReason, expected) => {
     expect(captureStatusFor(stopReason)).toBe(expected);
+  });
+});
+
+describe("low-yield scroll detection", () => {
+  it("treats a scroll with at most the threshold of new ids as low yield", () => {
+    expect(isLowYieldScroll(0, 1)).toBe(true);
+    expect(isLowYieldScroll(1, 1)).toBe(true);
+    expect(isLowYieldScroll(2, 1)).toBe(false);
+    expect(isLowYieldScroll(0, 0)).toBe(true);
   });
 });

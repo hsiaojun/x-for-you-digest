@@ -3,6 +3,7 @@
   "maxScrolls": 80,
   "maxDurationMinutes": 10,
   "staleScrollLimit": 8,
+  "staleNewIdThreshold": 1,
   "scrollViewportRatio": 0.82,
   "waitAfterScrollMs": 1800,
   "renderWaitMs": 30000,

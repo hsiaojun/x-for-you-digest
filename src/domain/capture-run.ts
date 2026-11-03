@@ -41,6 +41,15 @@ export function nextStaleCount(previous: number, foundNewIds: boolean): number {
   return foundNewIds ? 0 : previous + 1;
 }
 
+/**
+ * 自适应停止判据：某一轮滚动新增的全局帖子数 <= 阈值时视为“低产轮”。
+ * 阈值 0 即旧行为（只有完全无新增才算 stale）；阈值 1 时，连续 8 轮各只新增
+ * 1 条也会被判为 stale，避免“每轮只挤出一条、却硬滚到 80 轮”的浪费。
+ */
+export function isLowYieldScroll(foundNew: number, threshold: number): boolean {
+  return foundNew <= threshold;
+}
+
 const NORMAL_STOP_REASONS: ReadonlySet<StopReason> = new Set([
   "target_reached", "max_scrolls", "max_duration", "stale_feed",
 ]);

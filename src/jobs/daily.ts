@@ -1,5 +1,5 @@
 import type { AppConfig } from "../config.js";
-import { capture, type CaptureResult } from "./capture.js";
+import { capture, type CaptureProgress, type CaptureResult } from "./capture.js";
 import { enrichTopics, type EnrichReport } from "./enrich.js";
 import { createDailyBrief, type BriefResult } from "./brief.js";
 import { openDatabase } from "../db/index.js";
@@ -27,9 +27,11 @@ export async function runDaily(
     maxDurationMinutes?: number;
     skipEnrich?: boolean;
     enrichLimit?: number;
+    /** 采集进度回调，供网页进度条使用。 */
+    onProgress?: (progress: CaptureProgress) => void;
   } = {},
 ): Promise<DailyResult> {
-  const captureResult = await capture(config, options);
+  const captureResult = await capture(config, options, { onProgress: options.onProgress });
   const date = options.date ?? localDateKey();
 
   let validPosts = 0;

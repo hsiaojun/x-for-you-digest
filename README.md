@@ -89,6 +89,30 @@ npm run login
 
 建议的节奏：每天 `npm run daily`；每周 `npm run review`；想到什么就 `npm run search`。所有命令都在项目根目录执行。
 
+### 0. 网页版（最推荐）
+
+不想记命令？用网页版：一条命令启动本地网页，之后点按钮就能完成“采集 → 归类 → 深入查看 → 汇总”。
+
+```bash
+npm run web                  # 启动后自动在浏览器打开 http://127.0.0.1:4317
+npm run web -- --port 4400   # 指定端口（默认 4317，被占用会自动往后找）
+npm run web -- --no-open     # 不自动打开浏览器，手动访问终端里打印的地址
+```
+
+网页上的这些动作，正好对应“代替自己刷推特”的流程：
+
+1. **开始采集**：点一下，弹出专用浏览器读取 For You（需先 `npm run login` 登录）；完成后页面自动刷新归类。
+2. **按类浏览**：结果按「AI / LLM、软件开发、科技、航天、财经 / 商业、科学、时事、娱乐、生活、其他」分类列成卡片；单帖、未归纳的零散内容折叠在底部，不占主视角。
+3. **深入查看**：点任意话题的「查看原文与详情」，看到归纳卡片（是什么 / 为什么值得看 / 关键事实）和**每一条相关帖子的原始链接**。
+4. **评论总结（按需）**：在详情里点某条帖子旁的「💬 分析评论」，程序会**只读地**打开这条推文的详情页、读取有限条回复（默认最多 50 条、最多滚动 3 次），交给已配置的 LLM 后端归纳成「主要观点 / 争议点 / 值得一读」，并按 `tweet_id` 缓存，重复点击不再抓取。没有可用后端时只展示原始回复。遇到登录/验证/限流会立即停止并提示，绝不自动重试或绕过。
+5. **生成汇总**：点「生成汇总」，得到当天“刷到多少条、归为几类、最值得关注什么”的一段确定性总结。
+6. **划词解释（按需）**：在卡片或帖子正文里**选中一个不认识的词/一句话**，浮出小工具条，点「解释」→ 侧边弹出通俗解释（是什么 / 为什么重要 / 一句话类比），按词条缓存，同一个词第二次秒回；也可一键复制，或跳去 ChatGPT / 谷歌 / Perplexity 继续查。
+7. **拆分与反馈**：话题卡片上点「👍 归得对 / 👎 太杂了」记录反馈；在详情里勾选混进来的帖子 →「拆分所选为新话题」，把生活类内容从大话题里剥出去。
+8. **主题追问（按需）**：详情底部输入框问「这帮人在吵什么？对我有什么用？」，程序用该话题下的帖子作上下文即时作答。
+9. **采集进度 + 自适应停止**：开始采集后顶部显示进度条（已采多少帖 / 滚动几轮 / 用时）；连续几轮没有新帖就自动收手，不再死磕 `maxScrolls`。
+
+说明：网页版只是把现有 CLI 能力包了一层**本机 HTTP 服务**（只监听 `127.0.0.1`，无鉴权、不对外），不改变任何安全边界——采集仍然只读、不自动登录、不绕过验证。「分析评论」同样遵守这些边界：只读详情页与回复区，不点赞/回复/转发/关注，不调用任何未公开接口；它访问实时 X，因此只在用户主动点击时执行，结果缓存在本地 `tweet_summaries` 表；归纳用的提示词在 `prompts/tweet-comments.md`。
+
 ### 1. 采集
 
 ```bash
@@ -481,6 +505,7 @@ npm run llm     # 看配置与结论，不发请求
 | `npm run merge -- <target> <sources...>` | 手动合并话题并学习锚点 | 否 | 否 |
 | `npm run recluster` | 清空话题归属并重新聚类 | 否 | 否 |
 | `npm run daily` | 采集 → 归纳 → 简报 | 是 | 是（失败不影响简报） |
+| `npm run web` | 启动本地网页版：点按钮采集、按类浏览、查看原文、划词解释、拆分/反馈、主题追问与汇总 | 是（点“开始采集”时） | 是（失败不影响浏览） |
 | `npm run llm` | 显示 LLM 后端配置与可用性 | 否 | 否（不调用模型） |
 | `npm run doctor` | 本地环境与登录状态检查 | 否 | 否 |
 | `npm run stats` | 本地采集与话题库统计 | 否 | 否 |
@@ -503,6 +528,7 @@ npm run llm     # 看配置与结论，不发请求
 | `maxScrolls` | `80` | 最大滚动次数 |
 | `maxDurationMinutes` | `10` | 最大运行时长（分钟） |
 | `staleScrollLimit` | `8` | 连续多少轮无新帖子后停止 |
+| `staleNewIdThreshold` | `1` | 自适应停止：一轮新增 Post ID 数不超过此阈值即视为「低产出」；连续 `staleScrollLimit` 轮低产出就提前停止（`0` 表示只要没有全新帖子就算低产出） |
 | `scrollViewportRatio` | `0.82` | 每次滚动距离（视口比例） |
 | `waitAfterScrollMs` | `1800` | 每轮滚动后的等待时间（毫秒） |
 | `renderWaitMs` | `30000` | 进入主页后等待信息流渲染的超时（毫秒）；X 是单页应用，`domcontentloaded` 回来时信息流常未挂上 DOM，给足启动时间可避免把「渲染慢」误报成 `page_failure` |
@@ -653,8 +679,8 @@ npm run build
 ```
 
 - 测试使用 vitest，**不访问 X、不访问网络**；数据库测试用 `:memory:`，浏览器逻辑用 fake Page，profile/cookie 用临时目录。测试也**不调用真实 LLM 后端**——provider 选择与请求/响应处理用 stub（`vi.stubGlobal("fetch", ...)`、`vi.stubEnv`、假命令），并覆盖「后端可用」与「无可用后端」两条路径。
-- 覆盖范围：抽词与锚点（`terms`）、聚类与生命周期（`topic-cluster`）、简报渲染（`brief`）、SQLite 持久化与去重（`database`）、停止条件与 run 状态（`capture-run`）、锁（`lock`）、登录检查（`session`）、页面解析（`extractor`、`x-home`、`url`）、LLM 后端（`llm`、`llm-provider`、`enrich`、`weekly`）。
+- 覆盖范围：抽词与锚点（`terms`）、聚类与生命周期（`topic-cluster`）、简报渲染（`brief`）、SQLite 持久化与去重（`database`）、停止条件与 run 状态（`capture-run`，含自适应停止 `isLowYieldScroll`）、锁（`lock`）、登录检查（`session`）、页面解析（`extractor`、`x-home`、`url`）、LLM 后端（`llm`、`llm-provider`、`enrich`、`weekly`）、网页视图模型与外链（`web-view`）、话题拆分与反馈（`topic-split`）、划词解释与主题追问（`explain`）、评论读取与总结（`tweet-replies`、`tweet-summary`）。
 - 修改解析、持久化、去重、停止逻辑、run 状态、锁、登录状态检查、抽词、聚类、话题统计、简报渲染或 LLM 后端接入时，请同步更新测试。
-- 目录职责：`src/browser/`（X 页面与浏览器）、`src/jobs/`（采集、归并、归纳、简报、综述编排）、`src/db/`（SQLite 与全部 SQL）、`src/domain/`（纯逻辑：停理由、关键词、话题）、`src/reports/`（Markdown 渲染）、`src/llm/`（LLM 后端：`provider.ts` 接口 + `cli-harness.ts` + `openai-compatible.ts` + `index.ts` 选择）、`src/cli.ts`（命令入口）、`prompts/`（卡片与综述提示词）。
+- 目录职责：`src/browser/`（X 页面与浏览器，含按需读取推文回复的 `tweet-replies.ts`）、`src/jobs/`（采集、归并、归纳、简报、综述、评论总结编排）、`src/db/`（SQLite 与全部 SQL）、`src/domain/`（纯逻辑：停理由、关键词、话题）、`src/reports/`（Markdown 渲染）、`src/llm/`（LLM 后端：`provider.ts` 接口 + `cli-harness.ts` + `openai-compatible.ts` + `index.ts` 选择）、`src/web/`（网页版：`view.ts` 视图模型 + `page.ts` 单页 + `server.ts` 本机服务）、`src/cli.ts`（命令入口）、`prompts/`（卡片、评论总结、综述、术语解释、话题追问提示词）。
 - 新增一种 LLM 后端：实现 `LlmProvider`（`available` / `complete`），在 `resolveProvider` 里注册，补 zod schema 与配置表，并加「可用 / 不可用」两条测试；不要在 job 里直接 `spawn` 或 `fetch`。
 - 更详细的架构约束、安全红线和改动清单见 [AGENTS.md](AGENTS.md)。

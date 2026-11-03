@@ -40,6 +40,32 @@ export interface TopicPostRow {
   first_seen_at: string;
 }
 
+/** 单条推文评论区总结的缓存行（按需分析，见 jobs/tweet-summary.ts）。 */
+export interface TweetSummaryRow {
+  tweet_id: string;
+  summary: string | null;
+  reply_count: number;
+  model: string | null;
+  error: string | null;
+  generated_at: string;
+}
+
+/** 术语解释缓存行（网页「划词解释」，见 jobs/explain.ts）。 */
+export interface ConceptNoteRow {
+  term_key: string;
+  term: string;
+  explanation: string | null;
+  model: string | null;
+  error: string | null;
+  generated_at: string;
+}
+
+/** 话题反馈计数（👍/👎）。 */
+export interface TopicFeedbackCount {
+  good: number;
+  mixed: number;
+}
+
 export interface BriefTopic {
   id: number;
   slug: string;
@@ -772,6 +798,146 @@ export class Repository {
     return this.db.prepare("SELECT kind,subject,local_date,path FROM reports ORDER BY created_at DESC LIMIT ?").all(limit) as {
       kind: string; subject: string; local_date: string; path: string;
     }[];
+  }
+
+  // ---------------------------------------------------------------------------
+  // 单条推文的评论区总结（按需）
+  // ---------------------------------------------------------------------------
+
+  getTweetSummary(tweetId: string): TweetSummaryRow | null {
+    return (
+      this.db.prepare("SELECT * FROM tweet_summaries WHERE tweet_id=?").get(tweetId) as TweetSummaryRow | undefined
+    ) ?? null;
+  }
+
+  /** 写入/更新一条推文的评论总结；同一 tweet_id 只保留最新一份。 */
+  saveTweetSummary(
+    tweetId: string,
+    input: { summary: string | null; replyCount: number; model: string | null; error: string | null },
+    now = new Date(),
+  ): void {
+    this.db
+      .prepare(`INSERT INTO tweet_summaries(tweet_id,summary,reply_count,model,error,generated_at)
+        VALUES(?,?,?,?,?,?)
+        ON CONFLICT(tweet_id) DO UPDATE SET summary=excluded.summary,reply_count=excluded.reply_count,
+          model=excluded.model,error=excluded.error,generated_at=excluded.generated_at`)
+      .run(tweetId, input.summary, input.replyCount, input.model, input.error, now.toISOString());
+  }
+
+  // ---------------------------------------------------------------------------
+  // 划词解释缓存
+  // ---------------------------------------------------------------------------
+
+  getConceptNote(termKey: string): ConceptNoteRow | null {
+    return (
+      this.db.prepare("SELECT * FROM concept_notes WHERE term_key=?").get(termKey) as ConceptNoteRow | undefined
+    ) ?? null;
+  }
+
+  /** 写入/更新一条术语解释；同一 term_key 只保留最新一份。 */
+  saveConceptNote(
+    termKey: string,
+    term: string,
+    input: { explanation: string | null; model: string | null; error: string | null },
+    now = new Date(),
+  ): void {
+    this.db
+      .prepare(`INSERT INTO concept_notes(term_key,term,explanation,model,error,generated_at)
+        VALUES(?,?,?,?,?,?)
+        ON CONFLICT(term_key) DO UPDATE SET term=excluded.term,explanation=excluded.explanation,
+          model=excluded.model,error=excluded.error,generated_at=excluded.generated_at`)
+      .run(termKey, term, input.explanation, input.model, input.error, now.toISOString());
+  }
+
+  // ---------------------------------------------------------------------------
+  // 话题反馈
+  // ---------------------------------------------------------------------------
+
+  addTopicFeedback(topicId: number, kind: "good" | "mixed", now = new Date()): void {
+    this.db
+      .prepare("INSERT INTO topic_feedback(topic_id,kind,created_at) VALUES(?,?,?)")
+      .run(topicId, kind, now.toISOString());
+  }
+
+  getTopicFeedback(topicId: number): TopicFeedbackCount {
+    const row = this.db
+      .prepare(`SELECT COALESCE(SUM(CASE WHEN kind='good' THEN 1 ELSE 0 END),0) AS good,
+                       COALESCE(SUM(CASE WHEN kind='mixed' THEN 1 ELSE 0 END),0) AS mixed
+                FROM topic_feedback WHERE topic_id=?`)
+      .get(topicId) as { good: number; mixed: number };
+    return { good: Number(row.good), mixed: Number(row.mixed) };
+  }
+
+  /**
+   * 拆分话题：把 selected 中的帖子从 topicId 移到同一批帖子组成的新话题。
+   *
+   * 与 merge 互补：merge 解决“同一件事被拆成多条”，split 解决“多个故事被聚进一条”
+   * （例如 `ai·deepseek·api` 里混进了生活内容）。拆分后：
+   *   - 新话题继承这些帖子里“源话题已有锚点”的交集，未来同话题帖子可继续命中；
+   *   - 原、新话题都重算统计与标题；
+   *   - 若把原话题的帖子全部拆走，则删除空壳原话题。
+   * 返回新话题 id 与移动的帖子数（失败时 newTopicId=0）。
+   */
+  splitTopic(topicId: number, tweetIds: string[], now = new Date()): { newTopicId: number; moved: number } {
+    const topic = this.getTopic(topicId);
+    if (!topic) return { newTopicId: 0, moved: 0 };
+    const ids = [...new Set(tweetIds)].filter((id) => {
+      const row = this.db.prepare("SELECT topic_id FROM post_topics WHERE tweet_id=?").get(id) as
+        | { topic_id: number }
+        | undefined;
+      return row !== undefined && row.topic_id === topicId;
+    });
+    if (!ids.length) return { newTopicId: 0, moved: 0 };
+
+    const iso = now.toISOString();
+    const day = localDateKey(now);
+    const first = ids[0] ?? "";
+    const representative = this.db.prepare("SELECT text FROM posts WHERE tweet_id=?").get(first) as
+      | { text: string | null }
+      | undefined;
+    const title = firstSentence(representative?.text ?? "") || `${topic.title}（拆分）`;
+
+    let newTopicId = 0;
+    const tx = this.db.transaction(() => {
+      // slug 需全局唯一：带时间戳，避免与既有话题同名。
+      const slug = `split-${topicId}-${now.getTime().toString(36)}`;
+      newTopicId = Number(
+        this.db
+          .prepare(`INSERT INTO topics(slug,title,status,first_seen_at,last_seen_at,discovered_on,last_observed_on,created_at,updated_at)
+            VALUES(?,?,'active',?,?,?,?,?,?)`)
+          .run(slug, title, iso, iso, day, day, iso, iso).lastInsertRowid,
+      );
+      const update = this.db.prepare("UPDATE post_topics SET topic_id=?, method='manual', assigned_at=? WHERE tweet_id=?");
+      for (const id of ids) update.run(newTopicId, iso, id);
+    });
+    tx();
+
+    // 新话题继承源话题锚点中、被这些帖子实际用到的那些词，保证后续可继续命中。
+    this.db
+      .prepare(`INSERT INTO topic_anchors(topic_id,term,weight,kind)
+                SELECT ?, t.term, MAX(ta.weight), ta.kind FROM post_topics pt
+                JOIN post_terms t ON t.tweet_id = pt.tweet_id
+                JOIN topic_anchors ta ON ta.topic_id = ? AND ta.term = t.term
+                WHERE pt.topic_id = ? GROUP BY t.term
+                ON CONFLICT(topic_id,term) DO UPDATE SET weight=MAX(topic_anchors.weight, excluded.weight)`)
+      .run(newTopicId, topicId, newTopicId);
+
+    const remaining = Number(
+      (this.db.prepare("SELECT COUNT(*) AS n FROM post_topics WHERE topic_id=?").get(topicId) as { n: number }).n,
+    );
+    if (remaining === 0) {
+      // 全部帖子被拆走：原话题变成空壳，直接删除（锚点/事件随外键级联删除）。
+      this.db.prepare("DELETE FROM topics WHERE id=?").run(topicId);
+    } else {
+      this.refreshTopicStats(topicId, now);
+      this.retitleTopic(topicId);
+    }
+    this.refreshTopicStats(newTopicId, now);
+    this.retitleTopic(newTopicId);
+    this.db
+      .prepare("INSERT INTO topic_events(topic_id,run_id,kind,occurred_at,local_date,detail) VALUES(?,NULL,'discovered',?,?,?)")
+      .run(newTopicId, iso, day, `从话题 #${topicId} 拆分出 ${ids.length} 条帖子`);
+    return { newTopicId, moved: ids.length };
   }
 }
 

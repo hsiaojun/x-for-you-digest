@@ -8,7 +8,7 @@ import { acquireBrowserProfileLock } from "../browser/lock.js";
 import { detectStopCondition, goToForYou, waitForTimelineRender } from "../browser/x-home.js";
 import { scrollFeed } from "../browser/scroller.js";
 import type { CaptureState, StopReason } from "../domain/capture-run.js";
-import { captureStatusFor, nextStaleCount, stopReasonFor } from "../domain/capture-run.js";
+import { captureStatusFor, isLowYieldScroll, nextStaleCount, stopReasonFor } from "../domain/capture-run.js";
 import type { ExtractedPost } from "../domain/post.js";
 import { maxAgeMsFromHours, partitionByAge } from "../domain/post-age.js";
 import type { ClusterResult } from "./cluster.js";
@@ -29,9 +29,23 @@ export interface CaptureResult {
   topics: ClusterResult;
 }
 
+/** 采集进度快照，供网页进度条轮询（只在服务端内存里，不落库）。 */
+export interface CaptureProgress {
+  uniquePosts: number;
+  scrollCount: number;
+  elapsedMs: number;
+  staleScrolls: number;
+}
+
+export interface CaptureHooks {
+  /** 每轮滚动后回调一次，用于网页实时进度条。 */
+  onProgress?: (progress: CaptureProgress) => void;
+}
+
 export async function capture(
   config: AppConfig,
   overrides: Partial<Pick<AppConfig, "targetUniquePosts" | "maxScrolls" | "maxDurationMinutes">> = {},
+  hooks: CaptureHooks = {},
 ): Promise<CaptureResult> {
   const settings = { ...config, ...overrides };
   mkdirSync(dirname(resolve(settings.databasePath)), { recursive: true });
@@ -91,6 +105,7 @@ export async function capture(
       }
     }
     let staleScrolls = 0;
+    hooks.onProgress?.({ uniquePosts, scrollCount, elapsedMs: 0, staleScrolls: 0 });
 
     while (!finished) {
       if (interrupted) { stopReason = "interrupted"; finished = true; break; }
@@ -109,8 +124,10 @@ export async function capture(
         if (result.isNewInRun) newInThisScroll++;
       }
       clusterBatch(fresh);
-      staleScrolls = nextStaleCount(staleScrolls, newInThisScroll > 0);
+      // 自适应停止：该轮新增 <= staleNewIdThreshold 时算“低产轮”，连续多轮低产即停。
+      staleScrolls = nextStaleCount(staleScrolls, !isLowYieldScroll(newInThisScroll, settings.staleNewIdThreshold));
       const state: CaptureState = { uniquePosts, scrollCount, elapsedMs: Date.now() - startedAt, staleScrolls };
+      hooks.onProgress?.({ ...state });
       const reason = stopReasonFor(state, settings);
       log(`run=${runId} scroll=${scrollCount} visible=${extracted.length} kept=${fresh.length} skipped_stale=${stale.length} new_run=${newInThisScroll} unique_run=${uniquePosts} new_global=${globallyNewPosts} stale=${staleScrolls} elapsed=${Math.floor(state.elapsedMs / 1000)}s`);
       if (reason) { stopReason = reason; finished = true; break; }

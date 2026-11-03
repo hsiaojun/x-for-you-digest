@@ -115,6 +115,38 @@ CREATE TABLE IF NOT EXISTS topic_events (
   detail TEXT
 );
 
+-- 单条推文的评论区总结缓存（按需触发，见 src/jobs/tweet-summary.ts）。
+-- 以 tweet_id 为主键：同一条推文只保留最新总结，重复点击不会重复抓取/调用模型。
+CREATE TABLE IF NOT EXISTS tweet_summaries (
+  tweet_id TEXT PRIMARY KEY REFERENCES posts(tweet_id) ON DELETE CASCADE,
+  summary TEXT,
+  reply_count INTEGER NOT NULL DEFAULT 0,
+  model TEXT,
+  error TEXT,
+  generated_at TEXT NOT NULL
+);
+
+-- 概念解释缓存（网页「划词解释」按需触发，见 src/jobs/explain.ts）。
+-- 以规范化后的 term_key 为主键：同一个词条重复点击不再调用模型。
+CREATE TABLE IF NOT EXISTS concept_notes (
+  term_key TEXT PRIMARY KEY,
+  term TEXT NOT NULL,
+  explanation TEXT,
+  model TEXT,
+  error TEXT,
+  generated_at TEXT NOT NULL
+);
+
+-- 话题反馈：用户对聚类质量的主观判断（good=归得对，mixed=太杂了），
+-- 供后续拆分/阈值调整参考；只记录，不直接改变话题归属。
+CREATE TABLE IF NOT EXISTS topic_feedback (
+  id INTEGER PRIMARY KEY,
+  topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('good', 'mixed')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topic_feedback_topic ON topic_feedback(topic_id);
+
 -- 报告索引：日报 / 周报 / 专题都登记在这里，便于列出历史报告。
 CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY,
@@ -138,3 +170,5 @@ CREATE INDEX IF NOT EXISTS idx_topic_events_topic ON topic_events(topic_id, occu
 
 INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
