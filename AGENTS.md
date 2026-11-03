@@ -86,7 +86,7 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
   (`127.0.0.1`, default port 4317) exposing `/api/state`, `/api/topic/:id`,
   `/api/capture`, `/api/capture/status` (progress polling), `/api/summary`,
   `/api/tweet/:id/analyze`, `/api/explain`, `/api/research-links`, and
-  `/api/topic/:id/(split|feedback|ask)`. It only calls existing jobs (`runDaily`,
+  `/api/topic/:id/(split|feedback|ask|read|favorite)`. It only calls existing jobs (`runDaily`,
   `analyzeTweetComments`, `explainTerm`, `askAboutTopic`) and `Repository`; it must not
   duplicate SQL, add network calls, or loosen any safety invariant. Post text is untrusted:
   the page escapes everything before rendering. `buildResearchLinks` (in `view.ts`) only
@@ -164,7 +164,9 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
     `(kind, subject)`.
 - On-demand caches/tables (web only, not part of daily): `tweet_summaries` (per-tweet reply
   summary, `tweet_id` PK, cascade on `posts` delete), `concept_notes` (per-term explanation,
-  `term_key` PK), `topic_feedback` (`topic_id`, `kind` in `good`/`mixed`). `splitTopic` moves
+  `term_key` PK), `topic_feedback` (`topic_id`, `kind` in `good`/`mixed`), `topic_marks`
+  (`topic_id` PK, `read_at`/`favorite_at` nullable local read/favorite flags; rows pruned when
+  both cleared). `splitTopic` moves
   selected `post_topics` rows into a new topic (deleting the source if it becomes empty) and
   never rewrites observations.
 - `observation_count` and `post_count` are different things and must never be conflated:
@@ -268,8 +270,8 @@ bypassing X protections, analytics dashboards, multi-account support, scheduling
   one tweet read-only and summarizes its replies via the configured backend — an explicit,
   user-initiated X read that is never part of capture/daily and never retries. The page also
   offers 划词解释 (`/api/explain`), 外链研究 (`/api/research-links`), 话题拆分/反馈
-  (`/api/topic/:id/split|feedback`) and 主题追问 (`/api/topic/:id/ask`); all are user-initiated
-  and read-only.
+  (`/api/topic/:id/split|feedback`), 已读/收藏 (`/api/topic/:id/read|favorite`) and 主题追问
+  (`/api/topic/:id/ask`); all are user-initiated and read-only.
 - `npm run doctor` — local environment, schema, browser, profile, LLM backend and login-state
   checks; never opens X, but may initialize `data/` and the SQLite schema.
 - `npm run stats` — local database and topic-library summary.

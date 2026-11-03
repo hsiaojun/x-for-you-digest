@@ -24,6 +24,11 @@ export interface PostView {
   publishedAt: string | null;
 }
 
+export interface TopicMarkView {
+  read: boolean;
+  favorite: boolean;
+}
+
 export interface TopicView {
   id: number;
   slug: string;
@@ -35,6 +40,8 @@ export interface TopicView {
   hasCard: boolean;
   isNewToday: boolean;
   isSurgingToday: boolean;
+  isRead: boolean;
+  isFavorite: boolean;
   whatItIs: string | null;
   whyItMatters: string | null;
   confidence: string | null;
@@ -108,7 +115,7 @@ function categoryRank(name: string): number {
   return index === -1 ? TOPIC_CATEGORIES.length : index;
 }
 
-export function toTopicView(topic: BriefTopic): TopicView {
+export function toTopicView(topic: BriefTopic, mark?: TopicMarkView): TopicView {
   return {
     id: topic.id,
     slug: topic.slug,
@@ -120,6 +127,8 @@ export function toTopicView(topic: BriefTopic): TopicView {
     hasCard: Boolean(topic.card),
     isNewToday: topic.isNewToday,
     isSurgingToday: topic.isSurgingToday,
+    isRead: mark?.read ?? false,
+    isFavorite: mark?.favorite ?? false,
     whatItIs: topic.card?.whatItIs ?? topic.summary ?? null,
     whyItMatters: topic.card?.whyItMatters ?? null,
     confidence: topic.card?.confidence ?? null,
@@ -134,8 +143,12 @@ export function toTopicView(topic: BriefTopic): TopicView {
   };
 }
 
-export function buildStateView(brief: DailyBrief, date: string): StateView {
-  const views = brief.topics.map(toTopicView);
+export function buildStateView(
+  brief: DailyBrief,
+  date: string,
+  marks?: Map<number, TopicMarkView>,
+): StateView {
+  const views = brief.topics.map((topic) => toTopicView(topic, marks?.get(topic.id)));
   const significant = views.filter(isSignificant);
   const loose = views.filter((topic) => !isSignificant(topic)).sort(byObservationDesc);
 

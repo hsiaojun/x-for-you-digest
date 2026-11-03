@@ -14,6 +14,8 @@
  *   POST /api/topic/:id/split    把选中的帖子拆成一个新话题
  *   POST /api/topic/:id/feedback 记录话题反馈（good/mixed）
  *   POST /api/topic/:id/ask      就某个话题追问
+ *   POST /api/topic/:id/read     标记已读/未读（body.value: boolean）
+ *   POST /api/topic/:id/favorite 收藏/取消收藏（body.value: boolean）
  *   POST /api/summary?date= 生成确定性今日汇总文案
  *
  * 所有数据库访问都用短连接（open → 用 → close），与 CLI 任务保持一致，
@@ -70,6 +72,8 @@ interface TopicDetail {
   authors: string[];
   /** 话题反馈计数（👍 归得对 / 👎 太杂了）。 */
   feedback: { good: number; mixed: number };
+  /** 本地标记：已读 / 收藏。 */
+  mark: { read: boolean; favorite: boolean };
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -122,8 +126,14 @@ function parseDate(raw: string | null): string {
 function readState(config: AppConfig, date: string): StateView {
   const db = openDatabase(config.databasePath);
   try {
-    const brief = new Repository(db).getDailyBrief(date, config.excludePromotedFromDigest);
-    return buildStateView(brief, date);
+    const repository = new Repository(db);
+    const brief = repository.getDailyBrief(date, config.excludePromotedFromDigest);
+    const marks = repository.getTopicMarks(brief.topics.map((topic) => topic.id));
+    const markMap = new Map<number, { read: boolean; favorite: boolean }>();
+    for (const [topicId, mark] of marks) {
+      markMap.set(topicId, { read: Boolean(mark.read_at), favorite: Boolean(mark.favorite_at) });
+    }
+    return buildStateView(brief, date, markMap);
   } finally {
     db.close();
   }
@@ -173,6 +183,10 @@ function readTopic(config: AppConfig, id: number): TopicDetail | null {
       posts,
       authors: repository.getTopicAuthors(id),
       feedback: repository.getTopicFeedback(id),
+      mark: (() => {
+        const mark = repository.getTopicMark(id);
+        return { read: Boolean(mark?.read_at), favorite: Boolean(mark?.favorite_at) };
+      })(),
     };
   } finally {
     db.close();
@@ -320,7 +334,7 @@ export async function startWeb(options: WebOptions = {}): Promise<void> {
       return;
     }
 
-    const topicActionMatch = /^\/api\/topic\/(\d+)\/(split|feedback|ask)$/.exec(pathname);
+    const topicActionMatch = /^\/api\/topic\/(\d+)\/(split|feedback|ask|read|favorite)$/.exec(pathname);
     if (method === "POST" && topicActionMatch) {
       const topicId = Number(topicActionMatch[1]);
       const action = topicActionMatch[2];
@@ -329,6 +343,28 @@ export async function startWeb(options: WebOptions = {}): Promise<void> {
         body = await readJsonBody(req);
       } catch (error) {
         sendJson(res, 400, { error: error instanceof Error ? error.message : "请求体无效" });
+        return;
+      }
+
+      if (action === "read" || action === "favorite") {
+        const value = typeof body.value === "boolean" ? body.value : true;
+        const db = openDatabase(config.databasePath);
+        try {
+          const repository = new Repository(db);
+          if (!repository.getTopic(topicId)) {
+            sendJson(res, 404, { error: "话题不存在" });
+            return;
+          }
+          if (action === "read") repository.setTopicRead(topicId, value);
+          else repository.setTopicFavorite(topicId, value);
+          const mark = repository.getTopicMark(topicId);
+          sendJson(res, 200, {
+            ok: true,
+            mark: { read: Boolean(mark?.read_at), favorite: Boolean(mark?.favorite_at) },
+          });
+        } finally {
+          db.close();
+        }
         return;
       }
 

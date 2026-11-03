@@ -110,6 +110,8 @@ function baseView() {
     hasCard: false,
     isNewToday: false,
     isSurgingToday: false,
+    isRead: false,
+    isFavorite: false,
     whatItIs: null,
     whyItMatters: null,
     confidence: null,
@@ -181,5 +183,29 @@ describe("buildResearchLinks", () => {
 
   it("returns no links for an empty query", () => {
     expect(buildResearchLinks("   ")).toEqual([]);
+  });
+});
+
+describe("marks", () => {
+  it("applies read/favorite flags from the marks map", () => {
+    const state = buildStateView(
+      brief([topic({ id: 1 }), topic({ id: 2, slug: "t-2", title: "另一个话题" })]),
+      "2026-10-19",
+      new Map([[1, { read: true, favorite: true }]]),
+    );
+    const all = state.categories.flatMap((c) => c.topics);
+    const t1 = all.find((t) => t.id === 1)!;
+    const t2 = all.find((t) => t.id === 2)!;
+    expect(t1.isRead).toBe(true);
+    expect(t1.isFavorite).toBe(true);
+    expect(t2.isRead).toBe(false);
+    expect(t2.isFavorite).toBe(false);
+  });
+
+  it("defaults to unread when no marks are given", () => {
+    const state = buildStateView(brief([topic({ id: 5 })]), "2026-10-19");
+    const t = state.categories.flatMap((c) => c.topics).find((x) => x.id === 5)!;
+    expect(t.isRead).toBe(false);
+    expect(t.isFavorite).toBe(false);
   });
 });

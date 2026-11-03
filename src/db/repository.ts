@@ -66,6 +66,13 @@ export interface TopicFeedbackCount {
   mixed: number;
 }
 
+/** 话题的本地标记（已读 / 收藏），仅用于网页展示。 */
+export interface TopicMarkRow {
+  topic_id: number;
+  read_at: string | null;
+  favorite_at: string | null;
+}
+
 export interface BriefTopic {
   id: number;
   slug: string;
@@ -866,6 +873,66 @@ export class Repository {
                 FROM topic_feedback WHERE topic_id=?`)
       .get(topicId) as { good: number; mixed: number };
     return { good: Number(row.good), mixed: Number(row.mixed) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 话题标记（已读 / 收藏）
+  // ---------------------------------------------------------------------------
+
+  /** 批量取话题标记，供一次渲染整页时避免 N 次查询。 */
+  getTopicMarks(topicIds: number[]): Map<number, TopicMarkRow> {
+    const result = new Map<number, TopicMarkRow>();
+    const ids = [...new Set(topicIds)].filter((id) => Number.isInteger(id));
+    if (ids.length === 0) return result;
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT topic_id, read_at, favorite_at FROM topic_marks WHERE topic_id IN (${placeholders})`)
+      .all(...ids) as TopicMarkRow[];
+    for (const row of rows) result.set(row.topic_id, row);
+    return result;
+  }
+
+  getTopicMark(topicId: number): TopicMarkRow | null {
+    return (
+      (this.db.prepare("SELECT topic_id, read_at, favorite_at FROM topic_marks WHERE topic_id=?").get(topicId) as
+        | TopicMarkRow
+        | undefined) ?? null
+    );
+  }
+
+  setTopicRead(topicId: number, read: boolean, now = new Date()): void {
+    if (read) {
+      this.db
+        .prepare(
+          `INSERT INTO topic_marks(topic_id, read_at) VALUES(?,?)
+           ON CONFLICT(topic_id) DO UPDATE SET read_at=excluded.read_at`,
+        )
+        .run(topicId, now.toISOString());
+    } else {
+      this.db.prepare("UPDATE topic_marks SET read_at=NULL WHERE topic_id=?").run(topicId);
+      this.pruneEmptyMark(topicId);
+    }
+  }
+
+  setTopicFavorite(topicId: number, favorite: boolean, now = new Date()): void {
+    if (favorite) {
+      this.db
+        .prepare(
+          `INSERT INTO topic_marks(topic_id, favorite_at) VALUES(?,?)
+           ON CONFLICT(topic_id) DO UPDATE SET favorite_at=excluded.favorite_at`,
+        )
+        .run(topicId, now.toISOString());
+    } else {
+      this.db.prepare("UPDATE topic_marks SET favorite_at=NULL WHERE topic_id=?").run(topicId);
+      this.pruneEmptyMark(topicId);
+    }
+  }
+
+  /** 两个标记都清空后删除行，保持表精简。 */
+  private pruneEmptyMark(topicId: number): void {
+    this.db
+      .prepare("DELETE FROM topic_marks WHERE topic_id=? AND read_at IS NULL AND favorite_at IS NULL")
+      .run(topicId);
   }
 
   /**

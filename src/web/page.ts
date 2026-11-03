@@ -38,6 +38,9 @@ export function renderPage(): string {
   .topics{display:grid;grid-template-columns:1fr;gap:12px}
   @media(min-width:720px){.topics{grid-template-columns:1fr 1fr}}
   .topic{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+  .topic.read{opacity:.55;border-style:dashed}
+  body.only-unread .topic.read{display:none}
+  .badge.fav{border-color:var(--warn);color:var(--warn)}
   .topic h3{margin:0;font-size:15px;line-height:1.45;display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap}
   .badge{font-size:11px;font-weight:600;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 8px;white-space:nowrap}
   .meta{font-size:12.5px;color:var(--dim)}
@@ -90,6 +93,19 @@ export function renderPage(): string {
   #selpanel-body .note{color:var(--warn);font-size:12.5px}
   #selpanel-body .links{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
   #selpanel-body .ext{color:var(--accent);font-size:13px}
+  @media(max-width:640px){
+    header{padding:10px 12px;gap:8px;flex-wrap:wrap}
+    header .brand{font-size:15px}
+    header .controls{width:100%;justify-content:flex-start}
+    main{padding:12px}
+    .progress{padding:4px 12px}
+    .modal{padding:12px 6px}
+    .modal-inner{padding:18px 14px 22px;border-radius:12px}
+    #selpanel{right:8px;left:8px;bottom:8px;width:auto;max-height:60vh}
+    .ask{flex-direction:column}
+    .ask input{width:100%}
+    .fb{gap:6px}
+  }
 </style>
 </head>
 <body>
@@ -98,6 +114,7 @@ export function renderPage(): string {
   <div class="controls">
     <label>日期 <input id="date" type="date"></label>
     <button id="btn-capture">▶ 开始采集</button>
+    <button id="btn-unread" class="ghost">👁 只看未读</button>
     <button id="btn-summary" class="ghost">📋 生成汇总</button>
     <button id="btn-reload" class="ghost">↻ 刷新</button>
   </div>
@@ -177,8 +194,11 @@ export function renderPage(): string {
   }
 
   function renderTopic(topic){
-    var html = '<article class="topic"><h3>' + esc(topic.title) +
-      ' <span class="badge">' + (topic.hasCard ? "已归纳" : "待归纳") + "</span></h3>";
+    var cls = "topic" + (topic.isRead ? " read" : "");
+    var html = '<article class="' + cls + '"><h3>' + esc(topic.title) +
+      ' <span class="badge">' + (topic.hasCard ? "已归纳" : "待归纳") + "</span>" +
+      (topic.isFavorite ? ' <span class="badge fav">★ 收藏</span>' : "") +
+      (topic.isRead ? ' <span class="badge">已读</span>' : "") + "</h3>";
     html += '<div class="meta">';
     if (topic.isNewToday) html += '<span class="p new">新</span>';
     if (topic.isSurgingToday) html += '<span class="p hot">发酵</span>';
@@ -234,6 +254,10 @@ export function renderPage(): string {
       '<button class="ghost" type="button" data-fb="mixed">👎 太杂了</button>' +
       '<span class="fb-count">👍 ' + fb.good + " · 👎 " + fb.mixed + "</span>" +
       '<button class="link research" type="button">🔎 去外网问这个话题</button></div>';
+    var mk = topic.mark || { read: false, favorite: false };
+    html += '<div class="fb">' +
+      '<button class="ghost" type="button" data-mark="read">' + (mk.read ? "✓ 已读（点此取消）" : "标记已读") + "</button>" +
+      '<button class="ghost" type="button" data-mark="favorite">' + (mk.favorite ? "★ 已收藏（点此取消）" : "☆ 收藏") + "</button></div>";
     if (topic.card && topic.card.whatItIs){
       html += "<h3>是什么</h3><p>" + esc(topic.card.whatItIs) + "</p>";
       if (topic.card.whyItMatters) html += "<h3>为什么值得看</h3><p>" + esc(topic.card.whyItMatters) + "</p>";
@@ -317,6 +341,25 @@ export function renderPage(): string {
         if (el) el.textContent = "👍 " + res.feedback.good + " · 👎 " + res.feedback.mixed;
       }
     }).catch(function(err){ setStatus("反馈失败：" + err.message, "err"); });
+  }
+
+  function setMark(kind){
+    if (!currentTopic) return;
+    var cur = currentTopic.mark || { read: false, favorite: false };
+    var value = kind === "read" ? !cur.read : !cur.favorite;
+    api("/api/topic/" + currentTopic.id + "/" + kind, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ value: value }) }).then(function(res){
+      if (res && res.mark){
+        currentTopic.mark = res.mark;
+        var btns = document.querySelectorAll("#modal-body [data-mark]");
+        for (var i = 0; i < btns.length; i++){
+          var k = btns[i].getAttribute("data-mark");
+          if (k === "read") btns[i].textContent = res.mark.read ? "✓ 已读（点此取消）" : "标记已读";
+          else btns[i].textContent = res.mark.favorite ? "★ 已收藏（点此取消）" : "☆ 收藏";
+        }
+        setStatus(kind === "read" ? (res.mark.read ? "已标记为已读" : "已取消已读") : (res.mark.favorite ? "已收藏" : "已取消收藏"), "ok");
+        loadState(currentDate);
+      }
+    }).catch(function(err){ setStatus("操作失败：" + err.message, "err"); });
   }
 
   function splitSelected(){
@@ -483,6 +526,10 @@ export function renderPage(): string {
   $("btn-capture").addEventListener("click", runCapture);
   $("btn-summary").addEventListener("click", runSummary);
   $("btn-reload").addEventListener("click", function(){ loadState($("date").value || null); });
+  $("btn-unread").addEventListener("click", function(){
+    var on = document.body.classList.toggle("only-unread");
+    this.textContent = on ? "👁 显示全部" : "👁 只看未读";
+  });
   $("modal-close").addEventListener("click", closeModal);
   $("modal").addEventListener("click", function(e){ if (e.target === $("modal")) closeModal(); });
   $("modal-body").addEventListener("click", function(e){
@@ -491,6 +538,8 @@ export function renderPage(): string {
     if (el.classList.contains("analyze")) { analyzeComments(el); return; }
     var fb = el.getAttribute ? el.getAttribute("data-fb") : null;
     if (fb) { sendFeedback(fb); return; }
+    var mark = el.getAttribute ? el.getAttribute("data-mark") : null;
+    if (mark) { setMark(mark); return; }
     if (el.id === "split-btn") { splitSelected(); return; }
     if (el.id === "ask-btn") { askQuestion(); return; }
     if (el.classList.contains("research")) openResearch(currentTopic ? currentTopic.title : "");

@@ -147,6 +147,13 @@ CREATE TABLE IF NOT EXISTS topic_feedback (
 );
 CREATE INDEX IF NOT EXISTS idx_topic_feedback_topic ON topic_feedback(topic_id);
 
+-- 每条话题的本地标记：是否已读、是否收藏。仅影响网页展示，不改变聚类与统计。
+CREATE TABLE IF NOT EXISTS topic_marks (
+  topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+  read_at TEXT,
+  favorite_at TEXT
+);
+
 -- 报告索引：日报 / 周报 / 专题都登记在这里，便于列出历史报告。
 CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY,
@@ -172,3 +179,4 @@ INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, strftime
 INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
