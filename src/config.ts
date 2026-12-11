@@ -1,6 +1,11 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { z } from "zod";
+import {
+  DEFAULT_INTERESTS_CONFIG,
+  InterestsConfigSchema,
+  type InterestsConfig,
+} from "./domain/interest.js";
 
 const CliHarnessSchema = z.object({
   name: z.string().min(1),
@@ -80,4 +85,24 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return ConfigSchema.parse({ ...base as object, ...overrides });
 }
 
-export { ConfigSchema, CliHarnessSchema, HttpSchema };
+/** 读取兴趣配置；文件缺失时回退到内置默认配置。 */
+export function loadInterestsConfig(path = "config/interests.json"): InterestsConfig {
+  const resolved = resolve(path);
+  if (!existsSync(resolved)) return DEFAULT_INTERESTS_CONFIG;
+  const raw: unknown = JSON.parse(readFileSync(resolved, "utf8"));
+  return InterestsConfigSchema.parse(raw);
+}
+
+/** 校验并原子写入兴趣配置，避免并发写入产生半截 JSON。 */
+export function saveInterestsConfig(config: InterestsConfig, path = "config/interests.json"): InterestsConfig {
+  const parsed = InterestsConfigSchema.parse(config);
+  const resolved = resolve(path);
+  mkdirSync(dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmpPath, resolved);
+  return parsed;
+}
+
+export { ConfigSchema, CliHarnessSchema, HttpSchema, InterestsConfigSchema };
+export type { InterestsConfig };

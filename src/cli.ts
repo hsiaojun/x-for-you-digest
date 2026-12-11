@@ -2,11 +2,12 @@ import { Command } from "commander";
 import { accessSync, constants, existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { loadConfig } from "./config.js";
+import { loadConfig, loadInterestsConfig } from "./config.js";
 import { manualLogin } from "./browser/login.js";
 import { hasXAuthCookie } from "./browser/session.js";
 import type { StopReason } from "./domain/capture-run.js";
 import { capture } from "./jobs/capture.js";
+import { classifyAll } from "./jobs/classify.js";
 import { runDaily } from "./jobs/daily.js";
 import { enrichTopics } from "./jobs/enrich.js";
 import { createDailyBrief } from "./jobs/brief.js";
@@ -237,6 +238,32 @@ program
       console.log(`重新聚类完成：${posts.length} 条帖子 → ${result.topicIds.length} 个话题（新归属 ${result.assigned} 条）`);
       if (options.rebuildTerms) console.log("关键词倒排表已一并重建。");
       console.log("话题卡片已在重建中丢弃，需要时运行：npm run enrich -- --force");
+    } finally {
+      db.close();
+    }
+  });
+
+program
+  .command("classify")
+  .description("按个性化兴趣配置对全部历史推文与话题重新分类打标（不访问 X，不改话题卡片）")
+  .action(() => {
+    const config = loadConfig();
+    const interestsConfig = loadInterestsConfig();
+    const db = openDatabase(config.databasePath);
+    try {
+      const report = classifyAll(new Repository(db), interestsConfig);
+      console.log(
+        `兴趣分类完成：共 ${report.totalPosts} 条推文（命中 ${report.matchedPosts} 条，未命中保留 ${report.unmatchedPosts} 条），` +
+          `覆盖 ${report.matchedTopics}/${report.totalTopics} 个话题。`,
+      );
+      if (report.categoryCounts.length > 0) {
+        console.log("\n分类命中分布：");
+        for (const item of report.categoryCounts) {
+          console.log(
+            `  [${item.priority}] ${item.name} (${item.categoryId}): ${item.topicCount} 个话题 · ${item.postCount} 条推文`,
+          );
+        }
+      }
     } finally {
       db.close();
     }

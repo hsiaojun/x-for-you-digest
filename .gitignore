@@ -1,5 +1,6 @@
 # 依赖与构建产物
 node_modules/
+web/node_modules/
 dist/
 
 # 运行时状态（含敏感内容，绝不提交）

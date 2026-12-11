@@ -11,6 +11,8 @@ export interface ExtractedPost {
   isPromoted: boolean;
   hasImage: boolean;
   hasVideo: boolean;
+  externalLinks?: string[];
+  mediaUrls?: string[];
 }
 
 export interface StoredPost extends ExtractedPost {

@@ -15,6 +15,7 @@ describe("npm run help 命令清单", () => {
       "npm run search -- <query>",
       "npm run merge -- <target> <sources...>",
       "npm run recluster",
+      "npm run classify",
       "npm run doctor",
       "npm run stats",
       "npm run llm",

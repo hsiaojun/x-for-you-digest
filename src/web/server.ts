@@ -24,6 +24,8 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, resolve, sep } from "node:path";
 import type { AppConfig } from "../config.js";
 import { loadConfig } from "../config.js";
 import { openDatabase } from "../db/index.js";
@@ -35,7 +37,8 @@ import { askAboutTopic, explainTerm } from "../jobs/explain.js";
 import type { CaptureProgress } from "../jobs/capture.js";
 import { validateDate } from "../jobs/brief.js";
 import { localDateKey } from "../utils/time.js";
-import { buildResearchLinks, buildStateView, categorizeTopic, type StateView } from "./view.js";
+import { handleV2Api } from "./api-v2.js";
+import { buildResearchLinks, buildStateView, type StateView } from "./view.js";
 import { renderPage } from "./page.js";
 
 export interface WebOptions {
@@ -43,6 +46,23 @@ export interface WebOptions {
   /** 是否在启动后自动打开浏览器；默认 true。 */
   open?: boolean;
 }
+
+export interface WebServerHandlerOptions {
+  interestsPath?: string;
+  staticDir?: string;
+  runDailyImpl?: typeof runDaily;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
 
 const DEFAULT_PORT = 4317;
 const HOST = "127.0.0.1";
@@ -193,35 +213,103 @@ function readTopic(config: AppConfig, id: number): TopicDetail | null {
   }
 }
 
-export async function startWeb(options: WebOptions = {}): Promise<void> {
-  const config = loadConfig();
-  const startPort = options.port && options.port > 0 ? options.port : DEFAULT_PORT;
+function tryServeStatic(staticDir: string, pathname: string, res: ServerResponse): boolean {
+  const indexHtml = join(staticDir, "index.html");
+  if (!existsSync(indexHtml)) return false;
 
+  let decodedPath = pathname;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    sendJson(res, 400, { error: "非法路径" });
+    return true;
+  }
+
+  const relative = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+  if (relative.split(/[\\/]/).some((segment) => segment === "..")) {
+    sendJson(res, 403, { error: "禁止访问" });
+    return true;
+  }
+
+  const candidate = resolve(staticDir, relative);
+  if (candidate !== staticDir && !candidate.startsWith(`${staticDir}${sep}`)) {
+    sendJson(res, 403, { error: "禁止访问" });
+    return true;
+  }
+
+  if (existsSync(candidate) && statSync(candidate).isFile()) {
+    const ext = extname(candidate).toLowerCase();
+    const mime = MIME_TYPES[ext] ?? "application/octet-stream";
+    res.writeHead(200, { "content-type": mime, "cache-control": "no-store" });
+    res.end(readFileSync(candidate));
+    return true;
+  }
+
+  // SPA 客户端路由（无文件扩展名）回退到 index.html
+  if (!extname(relative)) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(readFileSync(indexHtml));
+    return true;
+  }
+  return false;
+}
+
+/** 创建可复用、可单测的本地 HTTP 请求处理器（仅绑定 127.0.0.1）。 */
+export function createWebRequestHandler(
+  config: AppConfig,
+  options: WebServerHandlerOptions = {},
+): (req: IncomingMessage, res: ServerResponse) => void {
+  const staticDir = resolve(options.staticDir ?? "dist/web-ui");
+  const executeDaily = options.runDailyImpl ?? runDaily;
   let capturing = false;
   let analyzing = false;
   let captureProgress: CaptureProgress | null = null;
 
-  const server = createServer((req, res) => {
-    void handleRequest(req, res).catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!res.headersSent) sendJson(res, 500, { error: message });
-      else res.end();
-    });
-  });
+  const startCapture = async () => {
+    capturing = true;
+    captureProgress = { uniquePosts: 0, scrollCount: 0, elapsedMs: 0, staleScrolls: 0 };
+    try {
+      return await executeDaily(config, {
+        onProgress: (progress) => {
+          captureProgress = { ...progress };
+        },
+      });
+    } finally {
+      capturing = false;
+      captureProgress = null;
+    }
+  };
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", `http://${HOST}`);
     const pathname = url.pathname;
 
-    if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-      sendText(res, 200, renderPage(), "text/html; charset=utf-8");
-      return;
-    }
-
     if (method === "GET" && pathname === "/favicon.ico") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    if (!pathname.startsWith("/api/") && (method === "GET" || method === "HEAD")) {
+      if (tryServeStatic(staticDir, pathname, res)) return;
+      if (pathname === "/" || pathname === "/index.html") {
+        sendText(res, 200, renderPage(), "text/html; charset=utf-8");
+        return;
+      }
+    }
+
+    if (
+      await handleV2Api(req, res, url, {
+        config,
+        interestsPath: options.interestsPath,
+        isCapturing: () => capturing,
+        startCapture,
+        readJsonBody,
+        sendJson,
+        sendText,
+      })
+    ) {
       return;
     }
 
@@ -279,21 +367,12 @@ export async function startWeb(options: WebOptions = {}): Promise<void> {
         sendJson(res, 409, { error: "已有一次采集在进行中，请等它结束。" });
         return;
       }
-      capturing = true;
-      captureProgress = { uniquePosts: 0, scrollCount: 0, elapsedMs: 0, staleScrolls: 0 };
       try {
-        const result = await runDaily(config, {
-          onProgress: (progress) => {
-            captureProgress = { ...progress };
-          },
-        });
+        const result = await startCapture();
         sendJson(res, 200, { ok: true, result });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         sendJson(res, 500, { error: message });
-      } finally {
-        capturing = false;
-        captureProgress = null;
       }
       return;
     }
@@ -441,10 +520,24 @@ export async function startWeb(options: WebOptions = {}): Promise<void> {
     sendJson(res, 404, { error: "未找到该路径" });
   }
 
+  return (req: IncomingMessage, res: ServerResponse) => {
+    void handleRequest(req, res).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!res.headersSent) sendJson(res, 500, { error: message });
+      else res.end();
+    });
+  };
+}
+
+export async function startWeb(options: WebOptions = {}): Promise<void> {
+  const config = loadConfig();
+  const startPort = options.port && options.port > 0 ? options.port : DEFAULT_PORT;
+  const server = createServer(createWebRequestHandler(config));
+
   const port = await listenOnFreePort(server, startPort);
   const pageUrl = `http://${HOST}:${port}/`;
-  console.log(`网页版已启动：${pageUrl}`);
-  console.log("在网页里点「开始采集」即可采集 → 归类 → 查看原文 → 汇总。按 Ctrl+C 停止服务。");
+  console.log(`X Intel 本地情报台已启动：${pageUrl}`);
+  console.log("仅监听 127.0.0.1 本机访问。按 Ctrl+C 停止服务。");
   if (options.open !== false) openInBrowser(pageUrl);
 }
 

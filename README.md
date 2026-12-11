@@ -505,15 +505,17 @@ npm run llm     # 看配置与结论，不发请求
 | `npm run search -- <query>` | 本地检索历史帖子 | 否 | 否 |
 | `npm run merge -- <target> <sources...>` | 手动合并话题并学习锚点 | 否 | 否 |
 | `npm run recluster` | 清空话题归属并重新聚类 | 否 | 否 |
-| `npm run daily` | 采集 → 归纳 → 简报 | 是 | 是（失败不影响简报） |
-| `npm run web` | 启动本地网页版：点按钮采集、按类浏览、查看原文、划词解释、拆分/反馈、已读/收藏、主题追问与汇总 | 是（点“开始采集”时） | 是（失败不影响浏览） |
+| `npm run daily` | 采集 → 分类 → 归纳 → 简报 | 是 | 是（失败不影响简报） |
+| `npm run classify` | 按 `config/interests.json` 对本地帖子与话题重算兴趣分类、标签与优先级 | 否 | 否 |
+| `npm run web` | 启动 X Intel 本地 Web 平台（`http://127.0.0.1:4317`）：今日情报、专区、详情、设置、研究提示词及扩展联动 | 是（点“开始采集”时） | 是（失败不影响浏览） |
 | `npm run llm` | 显示 LLM 后端配置与可用性 | 否 | 否（不调用模型） |
 | `npm run doctor` | 本地环境与登录状态检查 | 否 | 否 |
 | `npm run stats` | 本地采集与话题库统计 | 否 | 否 |
 | `npm run help` | 列出本项目的全部 `npm run` 命令及中文释义 | 否 | 否 |
-| `npm run build` | 编译 TypeScript 到 `dist/` | 否 | 否 |
+| `npm run build` | 编译服务端 TypeScript 到 `dist/` | 否 | 否 |
+| `npm run build:web` | 构建 `web/` React 前端到 `dist/web-ui/` | 否 | 否 |
 | `npm test` | 自动化测试（vitest） | 否 | 否 |
-| `npm run typecheck` | TypeScript 类型检查 | 否 | 否 |
+| `npm run typecheck` | 服务端与前端 TypeScript 类型检查（含 `typecheck:web`） | 否 | 否 |
 
 上表除 `build` / `test` / `typecheck` 外的命令都带有 `pre*` 钩子，会自动先执行 `npm run build`；只有直接运行 `node dist/cli.js ...` 时才需要手动 build。位置参数和选项都要放在 `--` 之后，例如 `npm run search -- "gpt-5" --limit 50`。
 
@@ -573,6 +575,27 @@ npm run llm     # 看配置与结论，不发请求
 - 命令行参数（`--target` 等）优先于配置文件。
 - 话题状态阈值、聚类阈值、卡片字段词表是代码常量，不通过配置文件调整。
 - 不要通过调大上限来尝试绕过 X 的限制；默认上限是保护机制。
+
+## V2.0 个性化情报中心（X Intel）
+
+### 兴趣标签配置（`config/interests.json`）
+
+- 支持 14 个一级技术兴趣分类与 `S / A / B / C` 四级优先级；未命中分类的推文仍保留在本地数据库，但默认卡片归纳按 `S > A > B > C` 优先级调度。
+- 可直接编辑 `config/interests.json` 或在 `npm run web` 的「设置中心」实时调整关键词、别名、URL 模式与优先级（改动自动重算本地分类）。
+
+### 本地 Web 情报平台（`npm run web`）
+
+- 仅监听回环地址 `http://127.0.0.1:4317`，静态资源由 `web/` 构建至 `dist/web-ui/`。
+- 页面视图：今日情报、OpenAI / Google AI / GitHub / AI Agent / 实用工具专区、历史话题库、我的收藏、全局搜索、采集记录、设置中心与独立话题详情页（AI 摘要与原始推文视觉隔离，全部外链与文本严格转义防 XSS）。
+
+### 与 `x-to-chatgpt` 扩展联动
+
+- 配套扩展仓库位于独立分支 `feature/digest-integration`，仅对 `http://127.0.0.1:4317/*` 与 `http://localhost:4317/*` 注入最小权限桥接脚本 `content/digest.js`，通过 `TopicPayload`（Schema v1）通信。
+- 支持「整个话题深度研究（`topic_research` 模板）」与「单条推文分析」一键发送；未安装扩展或超时时自动降级为复制结构化研究提示词。
+
+### 可选定时调度（macOS `launchd`）
+
+- [scripts/launchd/README.md](scripts/launchd/README.md) 提供手动安装的每日低频模板（默认 `09:00` 与 `21:00` 运行一次 `npm run daily`），保留全部采集硬上限且遇风控/登录失效零重试直接退出。
 
 ## 数据与隐私
 
@@ -682,6 +705,6 @@ npm run build
 - 测试使用 vitest，**不访问 X、不访问网络**；数据库测试用 `:memory:`，浏览器逻辑用 fake Page，profile/cookie 用临时目录。测试也**不调用真实 LLM 后端**——provider 选择与请求/响应处理用 stub（`vi.stubGlobal("fetch", ...)`、`vi.stubEnv`、假命令），并覆盖「后端可用」与「无可用后端」两条路径。
 - 覆盖范围：抽词与锚点（`terms`）、聚类与生命周期（`topic-cluster`）、简报渲染（`brief`）、SQLite 持久化与去重（`database`）、停止条件与 run 状态（`capture-run`，含自适应停止 `isLowYieldScroll`）、锁（`lock`）、登录检查（`session`）、页面解析（`extractor`、`x-home`、`url`）、LLM 后端（`llm`、`llm-provider`、`enrich`、`weekly`）、网页视图模型与外链（`web-view`）、话题拆分与反馈（`topic-split`）、划词解释与主题追问（`explain`）、评论读取与总结（`tweet-replies`、`tweet-summary`）。
 - 修改解析、持久化、去重、停止逻辑、run 状态、锁、登录状态检查、抽词、聚类、话题统计、简报渲染或 LLM 后端接入时，请同步更新测试。
-- 目录职责：`src/browser/`（X 页面与浏览器，含按需读取推文回复的 `tweet-replies.ts`）、`src/jobs/`（采集、归并、归纳、简报、综述、评论总结编排）、`src/db/`（SQLite 与全部 SQL）、`src/domain/`（纯逻辑：停理由、关键词、话题）、`src/reports/`（Markdown 渲染）、`src/llm/`（LLM 后端：`provider.ts` 接口 + `cli-harness.ts` + `openai-compatible.ts` + `index.ts` 选择）、`src/web/`（网页版：`view.ts` 视图模型 + `page.ts` 单页 + `server.ts` 本机服务）、`src/cli.ts`（命令入口）、`prompts/`（卡片、评论总结、综述、术语解释、话题追问提示词）。
+- 目录职责：`src/browser/`（X 页面与浏览器，含按需读取推文回复的 `tweet-replies.ts` 与外链/媒体提取）、`src/jobs/`（采集、兴趣分类 `classify.ts`、归并、归纳、简报、综述、评论总结编排）、`src/db/`（SQLite、增量迁移 `migrations.ts` 与全部 SQL）、`src/domain/`（纯逻辑：停理由、关键词、兴趣分类 `interest.ts`、项目实体与事件分面 `entity.ts`、话题）、`src/integration/`（ChatGPT 深度研究载荷协议 `chatgpt.ts`）、`src/reports/`（Markdown 渲染）、`src/llm/`（LLM 后端：`provider.ts` 接口 + `cli-harness.ts` + `openai-compatible.ts` + `index.ts` 选择）、`src/web/`（V2 REST API `api-v2.ts` + 视图模型 + `127.0.0.1` 本地托管服务）、`web/`（React + Vite + Tailwind 前端）、`scripts/launchd/`（可选手动安装定时模板）、`src/cli.ts`（命令入口）、`prompts/`（卡片、评论总结、综述、术语解释、话题追问提示词）。
 - 新增一种 LLM 后端：实现 `LlmProvider`（`available` / `complete`），在 `resolveProvider` 里注册，补 zod schema 与配置表，并加「可用 / 不可用」两条测试；不要在 job 里直接 `spawn` 或 `fetch`。
 - 更详细的架构约束、安全红线和改动清单见 [AGENTS.md](AGENTS.md)。

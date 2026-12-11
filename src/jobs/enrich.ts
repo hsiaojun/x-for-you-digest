@@ -14,6 +14,7 @@ import { extractJson } from "../llm/provider.js";
 import { defaultLlmConfig, resolveProvider } from "../llm/index.js";
 import type { LlmProvider } from "../llm/provider.js";
 import { parseTopicCard, type TopicCard } from "../domain/topic.js";
+import { PRIORITY_RANK } from "../domain/interest.js";
 import { localDateKey } from "../utils/time.js";
 
 export interface EnrichOptions {
@@ -69,11 +70,28 @@ export async function enrichTopics(repository: Repository, config: AppConfig, op
 
   const targets = options.topicIds?.length
     ? options.topicIds
-    : repository
-        .listTopics({ limit: 200 })
-        .filter((topic) => shouldEnrich(repository, topic.id, { force: options.force ?? false, minPosts, staleAfterHours, now }))
-        .slice(0, limit)
-        .map((topic) => topic.id);
+    : (() => {
+        const eligible = repository
+          .listTopics({ limit: 200 })
+          .filter((topic) =>
+            shouldEnrich(repository, topic.id, { force: options.force ?? false, minPosts, staleAfterHours, now }),
+          );
+        const interestMap = repository.getTopicInterestsBatch(eligible.map((t) => t.id));
+        const rankOf = (topicId: number): number => {
+          const rows = interestMap.get(topicId);
+          if (!rows || rows.length === 0) return PRIORITY_RANK.C;
+          return Math.max(...rows.map((r) => PRIORITY_RANK[r.priority] ?? PRIORITY_RANK.C));
+        };
+        return eligible
+          .sort(
+            (a, b) =>
+              rankOf(b.id) - rankOf(a.id) ||
+              b.observation_count - a.observation_count ||
+              b.last_seen_at.localeCompare(a.last_seen_at),
+          )
+          .slice(0, limit)
+          .map((topic) => topic.id);
+      })();
 
   if (targets.length === 0) return report;
 

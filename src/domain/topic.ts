@@ -10,6 +10,7 @@
 
 import type { ProperNouns, StrongTerms, TermFrequency } from "./terms.js";
 import { isVersionLike, termKind } from "./terms.js";
+import { facetsConflict, type EventFacet } from "./entity.js";
 
 export type TopicStatus = "active" | "quiet" | "dormant";
 
@@ -21,13 +22,15 @@ export type AssignmentMethod = "anchor" | "manual";
 export interface Anchor {
   term: string;
   weight: number;
-  kind: "tag" | "quant" | "latin" | "cjk";
+  kind: "tag" | "quant" | "latin" | "cjk" | "url";
 }
 
 export interface TopicAnchors {
   anchors: Map<string, Anchor>;
   /** 型号主干 -> 版本，如 gpt -> 5.2。用于阻止 gpt-5.1 与 gpt-5.2 被合并。 */
   versions: Map<string, string>;
+  /** 话题当前讨论的事件分面，用于阻止同一项目的安全漏洞与发布说明混入同一话题。 */
+  facet?: EventFacet;
 }
 
 /** 聚类用到的语料统计。由 Repository 从 post_terms 聚合得到，随采集增量更新。 */
@@ -44,6 +47,40 @@ export interface CorpusStats {
 const ENTITY_WEIGHT_THRESHOLD = 1.3;
 const MIN_IDF_FOR_LATIN = 0.55;
 const MIN_IDF_FOR_CJK = 0.8;
+
+/**
+ * 泛平台/泛行业品牌词：共享它们只意味着“属于同一大领域”，不能单独作为话题合并依据。
+ */
+const BROAD_PLATFORM_TERMS = new Set([
+  "openai",
+  "chatgpt",
+  "google",
+  "github",
+  "apple",
+  "microsoft",
+  "meta",
+  "amazon",
+  "twitter",
+  "ai",
+  "llm",
+  "agent",
+  "agents",
+  "coding",
+  "opensource",
+  "python",
+  "javascript",
+  "typescript",
+  "docker",
+  "linux",
+  "macos",
+  "ios",
+  "android",
+  "vps",
+]);
+
+export function isBroadPlatformTerm(term: string): boolean {
+  return BROAD_PLATFORM_TERMS.has(term.toLowerCase());
+}
 
 /**
  * 归一化 IDF（0–1，跨语料规模可比）。
@@ -143,13 +180,15 @@ export function versionsFrom(anchors: Map<string, Anchor>): Map<string, string> 
 export interface MatchCandidate {
   topicId: number;
   anchors: Map<string, Anchor>;
+  facet?: EventFacet;
+  versions?: Map<string, string>;
 }
 
 export interface MatchResult {
   topicId: number | null;
   score: number;
   shared: string[];
-  reason: "matched" | "no_candidate" | "version_conflict" | "below_threshold";
+  reason: "matched" | "no_candidate" | "version_conflict" | "facet_conflict" | "below_threshold";
 }
 
 /**
@@ -161,9 +200,15 @@ export interface MatchResult {
 export function matchTopic(post: TopicAnchors, candidates: MatchCandidate[]): MatchResult {
   let best: MatchResult = { topicId: null, score: 0, shared: [], reason: "no_candidate" };
   let sawConflict = false;
+  let sawFacetConflict = false;
   const postVersions = post.versions;
   for (const candidate of candidates) {
     const candidateVersions = versionsFrom(candidate.anchors);
+    if (candidate.versions) {
+      for (const [stem, ver] of candidate.versions) {
+        if (!candidateVersions.has(stem)) candidateVersions.set(stem, ver);
+      }
+    }
     let conflict = false;
     for (const [stem, version] of postVersions) {
       const other = candidateVersions.get(stem);
@@ -184,12 +229,18 @@ export function matchTopic(post: TopicAnchors, candidates: MatchCandidate[]): Ma
       const pairWeight = Math.min(anchor.weight, other.weight);
       score += pairWeight;
       if (anchor.kind === "quant") { quantHits++; continue; }
-      // 只有“实体型”词能单独促成合并：标签、型号版本，或权重足够高的专名。
-      // 普通英文词（supports、context、window）只能加分——它们在小语料里也可能拿到
-      // 高权重，但重合不足以说明两帖在讲同一件事。
+      if (anchor.kind === "url") {
+        entityHits++;
+        continue;
+      }
+      if (isBroadPlatformTerm(term)) continue;
       if (anchor.kind === "tag" || isVersionLike(term) || pairWeight >= ENTITY_WEIGHT_THRESHOLD) entityHits++;
     }
     if (shared.length === 0) continue;
+    if (post.facet && candidate.facet && facetsConflict(post.facet, candidate.facet)) {
+      sawFacetConflict = true;
+      continue;
+    }
     // 合并条件必须有一个实体锚点。仅有普通词或数量单位重合不算：
     // 「Claude 支持 1M tokens 上下文」和「Gemini 支持 1M tokens 上下文」共享
     // 1m / tokens / context / supports，但它们显然是两件事。
@@ -204,7 +255,10 @@ export function matchTopic(post: TopicAnchors, candidates: MatchCandidate[]): Ma
       best = { topicId: candidate.topicId, score, shared, reason: "matched" };
     }
   }
-  if (best.topicId === null && sawConflict && best.reason === "no_candidate") best.reason = "version_conflict";
+  if (best.topicId === null && best.reason === "no_candidate") {
+    if (sawConflict) best.reason = "version_conflict";
+    else if (sawFacetConflict) best.reason = "facet_conflict";
+  }
   return best;
 }
 
@@ -223,19 +277,29 @@ export function mergeAnchors(current: Map<string, Anchor>, incoming: Map<string,
   return current;
 }
 
-/** 兜底标题：锚点不足时用作者或日期兜底，避免话题没有名字。 */
+/** 兜底标题：优先展示词面锚点，无词面锚点时用规范化仓库名或作者兜底。 */
 export function fallbackTitle(anchors: Map<string, Anchor>, authorHandle: string | null): string {
-  const picked = [...anchors.values()].sort((a, b) => b.weight - a.weight).slice(0, 3).map((a) => a.term);
-  if (picked.length > 0) return picked.join(" · ");
+  const nonUrl = [...anchors.values()]
+    .filter((a) => a.kind !== "url" && !a.term.startsWith("url:") && !a.term.startsWith("repo:"))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 3)
+    .map((a) => a.term);
+  if (nonUrl.length > 0) return nonUrl.join(" · ");
+  const repoAnchor = [...anchors.values()].find((a) => a.term.startsWith("repo:"));
+  if (repoAnchor) return repoAnchor.term.slice(5);
   return authorHandle ? `@${authorHandle} 的帖子` : "未命名话题";
 }
 
 /** 话题 slug：优先用版本号/专名，保证同一话题重复聚类时得到同一个 slug。 */
 export function topicSlug(anchors: Map<string, Anchor>, taken: Set<string>): string {
-  const ranked = [...anchors.values()].sort((a, b) => b.weight - a.weight);
-  const preferred = ranked.find((a) => a.kind === "latin" || a.kind === "tag") ?? ranked[0];
+  const ranked = [...anchors.values()]
+    .filter((a) => !a.term.startsWith("url:"))
+    .sort((a, b) => b.weight - a.weight);
+  const preferred =
+    ranked.find((a) => (a.kind === "latin" || a.kind === "tag") && !a.term.startsWith("repo:")) ?? ranked[0];
+  const rawTerm = preferred?.term.startsWith("repo:") ? preferred.term.slice(5) : preferred?.term;
   const base =
-    (preferred?.term ?? "topic")
+    (rawTerm ?? "topic")
       .replace(/^[@#$]/, "")
       .replace(/[^a-z0-9\u4e00-\u9fa5]+/gi, "-")
       .replace(/^-+|-+$/g, "")

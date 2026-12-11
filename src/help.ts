@@ -19,6 +19,7 @@ export const RUN_SCRIPTS: ReadonlyArray<RunScript> = [
   { script: "npm run search -- <query>", meaning: "在本地话题库里检索历史内容（不访问 X）" },
   { script: "npm run merge -- <target> <sources...>", meaning: "手动合并话题（同一件事被拆成多个时），合并后自动学习" },
   { script: "npm run recluster", meaning: "清空话题归属并重新聚类（帖子本身不删除）" },
+  { script: "npm run classify", meaning: "按个性化兴趣配置对全部历史推文与话题重新分类打标（不访问 X，不改话题卡片）" },
   { script: "npm run doctor", meaning: "检查本地运行环境并初始化 SQLite" },
   { script: "npm run stats", meaning: "显示本地采集与话题库统计" },
   { script: "npm run llm", meaning: "显示当前 LLM 后端配置与可用性（不产生任何模型调用）" },

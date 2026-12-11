@@ -21,6 +21,14 @@ import {
   versionsFrom,
 } from "../domain/topic.js";
 import { extractTermDetail, type ProperNouns, type StrongTerms, type TermFrequency } from "../domain/terms.js";
+import {
+  detectEventFacet,
+  extractStandaloneVersion,
+  extractTopicEntities,
+  normalizeLinks,
+  type EventFacet,
+} from "../domain/entity.js";
+import { extractUrlsFromText } from "../domain/interest.js";
 import type { Repository } from "../db/repository.js";
 
 export interface ClusterResult {
@@ -75,10 +83,37 @@ export function clusterTopics(
   const corpus = repository.getCorpusStats();
 
   // 候选话题一次载入内存，避免每条帖子都扫一遍数据库；新建的话题也立即进入候选池。
-  const candidates = new Map<number, { anchors: Map<string, Anchor>; versions: Map<string, string> }>();
+  const candidates = new Map<
+    number,
+    { anchors: Map<string, Anchor>; versions: Map<string, string>; facet: EventFacet }
+  >();
   for (const topic of repository.getTopicCandidates(200)) {
     const anchors = repository.getTopicAnchors(topic.id);
-    candidates.set(topic.id, { anchors, versions: versionsFrom(anchors) });
+    const versions = versionsFrom(anchors);
+    const topicLinks = repository.getTopicLinks(topic.id);
+    const topicPosts = repository.getTopicPosts(topic.id, 8);
+    const topicUrls = topicLinks.map((l) => l.url);
+    let facet: EventFacet = "general";
+    const facetRank: Record<EventFacet, number> = {
+      security: 4,
+      major_update: 3,
+      release: 2,
+      tutorial: 1,
+      general: 0,
+    };
+    for (const tp of topicPosts) {
+      const f = detectEventFacet(tp.text, topicUrls);
+      if (facetRank[f] > facetRank[facet]) facet = f;
+      const ver = extractStandaloneVersion(tp.text);
+      if (ver) {
+        for (const link of topicLinks) {
+          if (link.kind === "github_repo" && link.repo_key && !versions.has(link.repo_key)) {
+            versions.set(link.repo_key, ver);
+          }
+        }
+      }
+    }
+    candidates.set(topic.id, { anchors, versions, facet });
   }
   const takenSlugs = repository.getTopicSlugs();
 
@@ -99,13 +134,46 @@ export function clusterTopics(
       continue;
     }
 
+    const storedLinks = repository.getPostLinks(post.tweetId).map((l) => l.url);
+    const normalizedLinks = normalizeLinks([
+      ...(post.externalLinks ?? []),
+      ...extractUrlsFromText(post.text),
+      ...storedLinks,
+    ]);
+    if (normalizedLinks.length > 0) {
+      repository.savePostLinks(post.tweetId, normalizedLinks, now);
+    }
+
+    const facet = detectEventFacet(post.text, normalizedLinks.map((l) => l.url));
     const frequency = frequencies.get(post.tweetId) ?? new Map();
     const post_anchors = buildAnchors(frequency, corpus, strongTerms.get(post.tweetId), properNounMap.get(post.tweetId));
+    post_anchors.facet = facet;
+
+    for (const link of normalizedLinks) {
+      if (link.kind === "github_repo" && link.repoKey) {
+        const repoAnchor = `repo:${link.repoKey.slice(7)}`;
+        post_anchors.anchors.set(repoAnchor, { term: repoAnchor, weight: 2.2, kind: "url" });
+      } else if (link.kind === "official_doc" || link.kind === "article") {
+        const urlAnchor = `url:${link.normalizedUrl}`;
+        post_anchors.anchors.set(urlAnchor, { term: urlAnchor, weight: 2.0, kind: "url" });
+      }
+    }
+    const standaloneVer = extractStandaloneVersion(post.text);
+    if (standaloneVer) {
+      for (const link of normalizedLinks) {
+        if (link.kind === "github_repo" && link.repoKey && !post_anchors.versions.has(link.repoKey)) {
+          post_anchors.versions.set(link.repoKey, standaloneVer);
+        }
+      }
+    }
+
     if (post_anchors.anchors.size === 0) continue; // 无正文/无特征：留给人工或后续补爬
 
     const matchCandidates: MatchCandidate[] = [...candidates.entries()].map(([topicId, value]) => ({
       topicId,
       anchors: value.anchors,
+      facet: value.facet,
+      versions: value.versions,
     }));
     const match = matchTopic(post_anchors, matchCandidates);
 
@@ -123,17 +191,40 @@ export function clusterTopics(
         anchors: post_anchors.anchors,
         now,
       });
-      candidates.set(topicId, { anchors: new Map(post_anchors.anchors), versions: versionsFrom(post_anchors.anchors) });
+      candidates.set(topicId, {
+        anchors: new Map(post_anchors.anchors),
+        versions: new Map(post_anchors.versions),
+        facet,
+      });
       result.newTopics++;
     } else {
       const existing = candidates.get(topicId)!;
       mergeAnchors(existing.anchors, post_anchors.anchors);
       existing.versions = versionsFrom(existing.anchors);
+      for (const [stem, ver] of post_anchors.versions) {
+        if (!existing.versions.has(stem)) existing.versions.set(stem, ver);
+      }
+      if (existing.facet === "general" && facet !== "general") {
+        existing.facet = facet;
+      }
       repository.saveTopicAnchors(topicId, existing.anchors);
       result.updatedTopics++;
     }
 
     repository.assignPostToTopic(post.tweetId, topicId, "anchor", match.score, now);
+    for (const link of normalizedLinks) {
+      if (link.kind === "github_repo" && link.repoKey) {
+        const projectId = repository.upsertProject(
+          {
+            projectKey: link.repoKey,
+            name: link.projectName ?? link.repoKey.slice(7),
+            repoUrl: link.repoUrl,
+          },
+          now,
+        );
+        repository.linkTopicProject(topicId, projectId, "primary", now);
+      }
+    }
     result.assigned++;
     topicIds.add(topicId);
 
@@ -159,6 +250,13 @@ export function clusterTopics(
     // 标题按“话题内有多少条帖子共享这个词”重排：比词权重更能代表这堆帖子在讲什么。
     repository.retitleTopic(topicId);
     const stats = repository.refreshTopicStats(topicId, now);
+    repository.saveTopicEntities(
+      topicId,
+      extractTopicEntities(
+        repository.getTopicLinks(topicId).map((link) => ({ kind: link.kind, repoKey: link.repo_key })),
+        repository.getTopicAnchors(topicId),
+      ),
+    );
     if (emitEvents && runId !== null) {
       // 幂等：同一次 run 里重复调用 clusterTopics 不应重复记 surging。
       if (entry.observed >= SURGE_MIN_OBSERVATIONS && repository.markSurgingOnce(topicId, runId, now, entry.observed)) {
@@ -190,6 +288,8 @@ export interface TopicEnrichmentInput {
   firstSeenAt: string;
   lastSeenAt: string;
   anchors: string[];
+  externalLinks: string[];
+  projects: Array<{ name: string; repoUrl: string | null }>;
   posts: {
     tweetId: string;
     canonicalUrl: string;
@@ -215,6 +315,10 @@ export function buildEnrichmentInput(repository: Repository, topicId: number, po
   const anchors: Anchor[] = [...repository.getTopicAnchors(topicId).values()]
     .sort((a, b) => b.weight - a.weight)
     .slice(0, 12);
+  const externalLinks = repository.getTopicLinks(topicId).slice(0, 8).map((link) => link.normalized_url);
+  const projects = repository
+    .getTopicProjects(topicId)
+    .map((proj) => ({ name: proj.name, repoUrl: proj.repo_url }));
   return {
     topicId,
     slug: topic.slug,
@@ -225,6 +329,8 @@ export function buildEnrichmentInput(repository: Repository, topicId: number, po
     firstSeenAt: topic.first_seen_at,
     lastSeenAt: topic.last_seen_at,
     anchors: anchors.map((anchor) => anchor.term),
+    externalLinks,
+    projects,
     posts,
   };
 }

@@ -147,12 +147,106 @@ CREATE TABLE IF NOT EXISTS topic_feedback (
 );
 CREATE INDEX IF NOT EXISTS idx_topic_feedback_topic ON topic_feedback(topic_id);
 
--- 每条话题的本地标记：是否已读、是否收藏。仅影响网页展示，不改变聚类与统计。
+-- 每条话题的本地标记：是否已读、是否收藏、是否忽略。仅影响网页展示，不改变聚类与统计。
 CREATE TABLE IF NOT EXISTS topic_marks (
   topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
   read_at TEXT,
   favorite_at TEXT
 );
+
+-- 个性化兴趣命中明细（v6 新增，支持一帖多分类）。
+CREATE TABLE IF NOT EXISTS post_interests (
+  tweet_id TEXT NOT NULL REFERENCES posts(tweet_id) ON DELETE CASCADE,
+  category_id TEXT NOT NULL,
+  priority TEXT NOT NULL CHECK (priority IN ('S', 'A', 'B', 'C')),
+  score REAL NOT NULL DEFAULT 0,
+  matched_tags_json TEXT NOT NULL DEFAULT '[]',
+  matched_at TEXT NOT NULL,
+  PRIMARY KEY (tweet_id, category_id)
+);
+CREATE INDEX IF NOT EXISTS idx_post_interests_cat ON post_interests(category_id, priority, score DESC);
+
+-- 话题级兴趣聚合结果（v6 新增，从话题下所有推文重算）。
+CREATE TABLE IF NOT EXISTS topic_interests (
+  topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+  category_id TEXT NOT NULL,
+  priority TEXT NOT NULL CHECK (priority IN ('S', 'A', 'B', 'C')),
+  score REAL NOT NULL DEFAULT 0,
+  matched_tags_json TEXT NOT NULL DEFAULT '[]',
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (topic_id, category_id)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_interests_cat ON topic_interests(category_id, is_primary, priority, score DESC);
+
+-- 推文命中标签索引（v6 新增）。
+CREATE TABLE IF NOT EXISTS post_tags (
+  tweet_id TEXT NOT NULL REFERENCES posts(tweet_id) ON DELETE CASCADE,
+  tag TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'interest' CHECK (source IN ('interest', 'entity', 'manual')),
+  PRIMARY KEY (tweet_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_post_tags_tag ON post_tags(tag);
+
+-- 推文外部链接（v7 新增：支持 GitHub 仓库与官方资料规范化）。
+CREATE TABLE IF NOT EXISTS post_links (
+  id INTEGER PRIMARY KEY,
+  tweet_id TEXT NOT NULL REFERENCES posts(tweet_id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  normalized_url TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('github_repo', 'official_doc', 'article', 'other')),
+  repo_key TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (tweet_id, normalized_url)
+);
+CREATE INDEX IF NOT EXISTS idx_post_links_tweet ON post_links(tweet_id);
+CREATE INDEX IF NOT EXISTS idx_post_links_repo ON post_links(repo_key) WHERE repo_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_post_links_norm ON post_links(normalized_url);
+
+-- 推文媒体 URL（v7 新增：只记链接，不下载二进制）。
+CREATE TABLE IF NOT EXISTS post_media (
+  id INTEGER PRIMARY KEY,
+  tweet_id TEXT NOT NULL REFERENCES posts(tweet_id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('image', 'video')),
+  created_at TEXT NOT NULL,
+  UNIQUE (tweet_id, url)
+);
+CREATE INDEX IF NOT EXISTS idx_post_media_tweet ON post_media(tweet_id);
+
+-- 项目实体表（v7 新增：同一项目的不同事件保持独立话题，同时关联同一项目）。
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY,
+  project_key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  repo_url TEXT,
+  homepage_url TEXT,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 话题与项目多对多关联（v7 新增）。
+CREATE TABLE IF NOT EXISTS topic_projects (
+  topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL DEFAULT 'primary' CHECK (relation IN ('primary', 'mentioned')),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (topic_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_projects_project ON topic_projects(project_id);
+
+-- 话题级结构化实体索引（v7 新增）。
+CREATE TABLE IF NOT EXISTS topic_entities (
+  topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+  entity TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('project', 'model', 'version', 'tool', 'concept')),
+  weight REAL NOT NULL DEFAULT 1,
+  PRIMARY KEY (topic_id, entity)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_entities_entity ON topic_entities(entity);
 
 -- 报告索引：日报 / 周报 / 专题都登记在这里，便于列出历史报告。
 CREATE TABLE IF NOT EXISTS reports (

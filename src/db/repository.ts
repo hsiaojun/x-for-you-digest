@@ -4,6 +4,19 @@ import type { CaptureStatus, StopReason } from "../domain/capture-run.js";
 import type { Anchor, CorpusStats, TopicCard, TopicEventKind, TopicStatus } from "../domain/topic.js";
 import { statusFor } from "../domain/topic.js";
 import type { TermFrequency } from "../domain/terms.js";
+import {
+  aggregateTopicInterests,
+  extractUrlsFromText,
+  type InterestPriority,
+  type PostClassificationResult,
+  type TopicInterestAggregate,
+} from "../domain/interest.js";
+import {
+  normalizeLinks,
+  type ExtractedEntity,
+  type LinkKind,
+  type NormalizedLink,
+} from "../domain/entity.js";
 import { nowIso, dateKeyForIso, addLocalDays, localDateKey } from "../utils/time.js";
 
 export interface RunPostResult { isNewGlobal: boolean; isNewInRun: boolean; uniquePosts: number }
@@ -66,11 +79,105 @@ export interface TopicFeedbackCount {
   mixed: number;
 }
 
-/** 话题的本地标记（已读 / 收藏），仅用于网页展示。 */
+/** 话题的本地标记（已读 / 收藏 / 忽略），仅用于网页展示。 */
 export interface TopicMarkRow {
   topic_id: number;
   read_at: string | null;
   favorite_at: string | null;
+  dismissed_at: string | null;
+}
+
+export interface PostInterestRow {
+  tweet_id: string;
+  category_id: string;
+  priority: InterestPriority;
+  score: number;
+  matched_tags_json: string;
+  matched_at: string;
+}
+
+export interface TopicInterestRow {
+  topic_id: number;
+  category_id: string;
+  priority: InterestPriority;
+  score: number;
+  matched_tags_json: string;
+  is_primary: number;
+  updated_at: string;
+}
+
+export interface PostLinkRow {
+  id: number;
+  tweet_id: string;
+  url: string;
+  normalized_url: string;
+  domain: string;
+  kind: LinkKind;
+  repo_key: string | null;
+  created_at: string;
+}
+
+export interface PostMediaRow {
+  id: number;
+  tweet_id: string;
+  url: string;
+  kind: "image" | "video";
+  created_at: string;
+}
+
+export interface ProjectRow {
+  id: number;
+  project_key: string;
+  name: string;
+  repo_url: string | null;
+  homepage_url: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TopicEntityRow {
+  topic_id: number;
+  entity: string;
+  kind: ExtractedEntity["kind"];
+  weight: number;
+}
+
+export interface TopicQueryOptions {
+  date?: string;
+  categoryIds?: string[];
+  priority?: InterestPriority;
+  status?: TopicStatus;
+  onlyUnread?: boolean;
+  onlyFavorite?: boolean;
+  includeDismissed?: boolean;
+  projectId?: number;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+  excludePromoted?: boolean;
+}
+
+export interface TopicQueryResult {
+  total: number;
+  page: number;
+  pageSize: number;
+  items: TopicRow[];
+}
+
+export interface DashboardStats {
+  date: string;
+  uniquePosts: number;
+  matchedPosts: number;
+  topicCount: number;
+  matchedTopicCount: number;
+  newTopicCount: number;
+  surgingTopicCount: number;
+  unreadCount: number;
+  favoriteCount: number;
+  priorityCounts: Record<InterestPriority, number>;
+  categoryCounts: Array<{ categoryId: string; priority: InterestPriority; topicCount: number; postCount: number }>;
 }
 
 export interface BriefTopic {
@@ -161,6 +268,11 @@ export class Repository {
       }
     });
     tx();
+    const links = normalizeLinks([...(post.externalLinks ?? []), ...extractUrlsFromText(post.text)]);
+    if (links.length > 0) this.savePostLinks(post.tweetId, links, new Date(seenAt));
+    if (post.mediaUrls && post.mediaUrls.length > 0) {
+      this.savePostMedia(post.tweetId, post.mediaUrls, post.hasVideo ? "video" : "image", new Date(seenAt));
+    }
     const counts = this.db.prepare("SELECT COUNT(*) AS unique_posts FROM run_posts WHERE run_id=?").get(runId) as { unique_posts: number };
     return { isNewGlobal, isNewInRun, uniquePosts: counts.unique_posts };
   }
@@ -369,7 +481,7 @@ export class Repository {
                 FROM post_topics pt
                 JOIN post_terms t ON t.tweet_id = pt.tweet_id
                 JOIN topic_anchors ta ON ta.topic_id = pt.topic_id AND ta.term = t.term
-                WHERE pt.topic_id = ?
+                WHERE pt.topic_id = ? AND ta.kind != 'url' AND t.term NOT LIKE 'url:%' AND t.term NOT LIKE 'repo:%'
                 GROUP BY t.term
                 ORDER BY df DESC, weight DESC, t.term ASC
                 LIMIT 20`)
@@ -754,6 +866,12 @@ export class Repository {
                     ON CONFLICT(topic_id,term) DO UPDATE SET weight=MAX(topic_anchors.weight, excluded.weight)`)
           .run(targetId, sourceId);
         this.db.prepare("UPDATE topic_events SET topic_id=? WHERE topic_id=?").run(targetId, sourceId);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO topic_projects(topic_id, project_id, relation, created_at)
+             SELECT ?, project_id, relation, created_at FROM topic_projects WHERE topic_id=?`,
+          )
+          .run(targetId, sourceId);
         this.db.prepare("DELETE FROM topic_anchors WHERE topic_id=?").run(sourceId);
         this.db.prepare("DELETE FROM topics WHERE id=?").run(sourceId);
       }
@@ -761,6 +879,7 @@ export class Repository {
     tx();
     this.retitleTopic(targetId);
     this.refreshTopicStats(targetId, now);
+    this.refreshTopicInterests(targetId, now);
     this.db
       .prepare("INSERT INTO topic_events(topic_id,run_id,kind,occurred_at,local_date,detail) VALUES(?,NULL,'discovered',?,?,?)")
       .run(targetId, now.toISOString(), localDateKey(now), `手动合并了 ${sources.length} 个话题`);
@@ -886,7 +1005,7 @@ export class Repository {
     if (ids.length === 0) return result;
     const placeholders = ids.map(() => "?").join(",");
     const rows = this.db
-      .prepare(`SELECT topic_id, read_at, favorite_at FROM topic_marks WHERE topic_id IN (${placeholders})`)
+      .prepare(`SELECT topic_id, read_at, favorite_at, dismissed_at FROM topic_marks WHERE topic_id IN (${placeholders})`)
       .all(...ids) as TopicMarkRow[];
     for (const row of rows) result.set(row.topic_id, row);
     return result;
@@ -894,7 +1013,7 @@ export class Repository {
 
   getTopicMark(topicId: number): TopicMarkRow | null {
     return (
-      (this.db.prepare("SELECT topic_id, read_at, favorite_at FROM topic_marks WHERE topic_id=?").get(topicId) as
+      (this.db.prepare("SELECT topic_id, read_at, favorite_at, dismissed_at FROM topic_marks WHERE topic_id=?").get(topicId) as
         | TopicMarkRow
         | undefined) ?? null
     );
@@ -928,11 +1047,604 @@ export class Repository {
     }
   }
 
-  /** 两个标记都清空后删除行，保持表精简。 */
+  setTopicDismissed(topicId: number, dismissed: boolean, now = new Date()): void {
+    if (dismissed) {
+      this.db
+        .prepare(
+          `INSERT INTO topic_marks(topic_id, dismissed_at) VALUES(?,?)
+           ON CONFLICT(topic_id) DO UPDATE SET dismissed_at=excluded.dismissed_at`,
+        )
+        .run(topicId, now.toISOString());
+    } else {
+      this.db.prepare("UPDATE topic_marks SET dismissed_at=NULL WHERE topic_id=?").run(topicId);
+      this.pruneEmptyMark(topicId);
+    }
+  }
+
+  /** 全部标记都清空后删除行，保持表精简。 */
   private pruneEmptyMark(topicId: number): void {
     this.db
-      .prepare("DELETE FROM topic_marks WHERE topic_id=? AND read_at IS NULL AND favorite_at IS NULL")
+      .prepare("DELETE FROM topic_marks WHERE topic_id=? AND read_at IS NULL AND favorite_at IS NULL AND dismissed_at IS NULL")
       .run(topicId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 个性化兴趣标签与分类聚合（v6）
+  // ---------------------------------------------------------------------------
+
+  savePostInterests(tweetId: string, result: PostClassificationResult, now = new Date()): void {
+    const matchedAt = now.toISOString();
+    const insertInterest = this.db.prepare(
+      `INSERT INTO post_interests(tweet_id,category_id,priority,score,matched_tags_json,matched_at)
+       VALUES(?,?,?,?,?,?)`,
+    );
+    const insertTag = this.db.prepare(
+      "INSERT OR IGNORE INTO post_tags(tweet_id,tag,source) VALUES(?,?,'interest')",
+    );
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM post_interests WHERE tweet_id=?").run(tweetId);
+      for (const match of result.matches) {
+        insertInterest.run(
+          tweetId,
+          match.categoryId,
+          match.priority,
+          match.score,
+          JSON.stringify(match.matchedTags),
+          matchedAt,
+        );
+      }
+      this.db.prepare("DELETE FROM post_tags WHERE tweet_id=? AND source='interest'").run(tweetId);
+      for (const tag of result.tags) insertTag.run(tweetId, tag);
+    });
+    tx();
+  }
+
+  getPostInterests(tweetId: string): PostInterestRow[] {
+    return this.db
+      .prepare("SELECT * FROM post_interests WHERE tweet_id=? ORDER BY score DESC, category_id ASC")
+      .all(tweetId) as PostInterestRow[];
+  }
+
+  getPostInterestsBatch(tweetIds: string[]): Map<string, PostInterestRow[]> {
+    const result = new Map<string, PostInterestRow[]>();
+    const ids = [...new Set(tweetIds)].filter((id) => id.length > 0);
+    if (ids.length === 0) return result;
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM post_interests WHERE tweet_id IN (${placeholders}) ORDER BY score DESC, category_id ASC`)
+      .all(...ids) as PostInterestRow[];
+    for (const row of rows) {
+      const bucket = result.get(row.tweet_id) ?? [];
+      bucket.push(row);
+      result.set(row.tweet_id, bucket);
+    }
+    return result;
+  }
+
+  getPostTags(tweetId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT tag FROM post_tags WHERE tweet_id=? ORDER BY tag ASC")
+      .all(tweetId) as Array<{ tag: string }>;
+    return rows.map((row) => row.tag);
+  }
+
+  saveTopicInterests(topicId: number, items: TopicInterestAggregate[], now = new Date()): void {
+    const updatedAt = now.toISOString();
+    const insert = this.db.prepare(
+      `INSERT INTO topic_interests(topic_id,category_id,priority,score,matched_tags_json,is_primary,updated_at)
+       VALUES(?,?,?,?,?,?,?)`,
+    );
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM topic_interests WHERE topic_id=?").run(topicId);
+      for (const item of items) {
+        insert.run(
+          topicId,
+          item.categoryId,
+          item.priority,
+          item.score,
+          JSON.stringify(item.matchedTags),
+          item.isPrimary ? 1 : 0,
+          updatedAt,
+        );
+      }
+    });
+    tx();
+  }
+
+  getTopicInterests(topicId: number): TopicInterestRow[] {
+    return this.db
+      .prepare("SELECT * FROM topic_interests WHERE topic_id=? ORDER BY is_primary DESC, score DESC, category_id ASC")
+      .all(topicId) as TopicInterestRow[];
+  }
+
+  getTopicInterestsBatch(topicIds: number[]): Map<number, TopicInterestRow[]> {
+    const result = new Map<number, TopicInterestRow[]>();
+    const ids = [...new Set(topicIds)].filter((id) => Number.isInteger(id));
+    if (ids.length === 0) return result;
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM topic_interests WHERE topic_id IN (${placeholders})
+         ORDER BY is_primary DESC, score DESC, category_id ASC`,
+      )
+      .all(...ids) as TopicInterestRow[];
+    for (const row of rows) {
+      const bucket = result.get(row.topic_id) ?? [];
+      bucket.push(row);
+      result.set(row.topic_id, bucket);
+    }
+    return result;
+  }
+
+  /** 基于话题下所有推文的兴趣命中结果重新聚合 topic_interests。 */
+  refreshTopicInterests(topicId: number, now = new Date()): TopicInterestAggregate[] {
+    const postRows = this.db
+      .prepare("SELECT tweet_id FROM post_topics WHERE topic_id=?")
+      .all(topicId) as Array<{ tweet_id: string }>;
+    if (postRows.length === 0) {
+      this.saveTopicInterests(topicId, [], now);
+      return [];
+    }
+    const byPost = this.getPostInterestsBatch(postRows.map((row) => row.tweet_id));
+    const postMatchesList = postRows.map((row) =>
+      (byPost.get(row.tweet_id) ?? []).map((item) => {
+        let matchedTags: string[] = [];
+        try {
+          const parsed: unknown = JSON.parse(item.matched_tags_json);
+          if (Array.isArray(parsed)) {
+            matchedTags = parsed.filter((t): t is string => typeof t === "string");
+          }
+        } catch {
+          matchedTags = [];
+        }
+        return {
+          categoryId: item.category_id,
+          priority: item.priority,
+          score: item.score,
+          matchedTags,
+        };
+      }),
+    );
+    const aggregated = aggregateTopicInterests(postMatchesList);
+    this.saveTopicInterests(topicId, aggregated, now);
+    return aggregated;
+  }
+
+  listAllTopicIds(): number[] {
+    const rows = this.db.prepare("SELECT id FROM topics ORDER BY id ASC").all() as Array<{ id: number }>;
+    return rows.map((row) => Number(row.id));
+  }
+
+  getInterestCategoryCounts(): Array<{
+    category_id: string;
+    priority: InterestPriority;
+    topic_count: number;
+    post_count: number;
+  }> {
+    const topicRows = this.db
+      .prepare(
+        `SELECT category_id, priority, COUNT(*) AS topic_count
+         FROM topic_interests
+         GROUP BY category_id`,
+      )
+      .all() as Array<{ category_id: string; priority: InterestPriority; topic_count: number }>;
+    const postRows = this.db
+      .prepare(
+        `SELECT category_id, priority, COUNT(*) AS post_count
+         FROM post_interests
+         GROUP BY category_id`,
+      )
+      .all() as Array<{ category_id: string; priority: InterestPriority; post_count: number }>;
+    const map = new Map<
+      string,
+      { category_id: string; priority: InterestPriority; topic_count: number; post_count: number }
+    >();
+    for (const row of postRows) {
+      map.set(row.category_id, {
+        category_id: row.category_id,
+        priority: row.priority,
+        topic_count: 0,
+        post_count: Number(row.post_count),
+      });
+    }
+    for (const row of topicRows) {
+      const existing = map.get(row.category_id);
+      if (existing) existing.topic_count = Number(row.topic_count);
+      else {
+        map.set(row.category_id, {
+          category_id: row.category_id,
+          priority: row.priority,
+          topic_count: Number(row.topic_count),
+          post_count: 0,
+        });
+      }
+    }
+    return [...map.values()];
+  }
+
+  // ---------------------------------------------------------------------------
+  // 外部链接、媒体、项目与实体索引（v7）
+  // ---------------------------------------------------------------------------
+
+  savePostLinks(tweetId: string, links: readonly NormalizedLink[], now = new Date()): void {
+    if (links.length === 0) return;
+    const createdAt = now.toISOString();
+    const insert = this.db.prepare(
+      `INSERT INTO post_links(tweet_id, url, normalized_url, domain, kind, repo_key, created_at)
+       VALUES(?,?,?,?,?,?,?)
+       ON CONFLICT(tweet_id, normalized_url) DO UPDATE SET
+         kind=excluded.kind,
+         repo_key=COALESCE(excluded.repo_key, post_links.repo_key)`,
+    );
+    const tx = this.db.transaction(() => {
+      for (const link of links) {
+        insert.run(tweetId, link.url, link.normalizedUrl, link.domain, link.kind, link.repoKey, createdAt);
+      }
+    });
+    tx();
+  }
+
+  getPostLinks(tweetId: string): PostLinkRow[] {
+    return this.db
+      .prepare("SELECT * FROM post_links WHERE tweet_id=? ORDER BY id ASC")
+      .all(tweetId) as PostLinkRow[];
+  }
+
+  getPostLinksBatch(tweetIds: string[]): Map<string, PostLinkRow[]> {
+    const result = new Map<string, PostLinkRow[]>();
+    const ids = [...new Set(tweetIds)].filter((id) => id.length > 0);
+    if (ids.length === 0) return result;
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM post_links WHERE tweet_id IN (${placeholders}) ORDER BY id ASC`)
+      .all(...ids) as PostLinkRow[];
+    for (const row of rows) {
+      const bucket = result.get(row.tweet_id) ?? [];
+      bucket.push(row);
+      result.set(row.tweet_id, bucket);
+    }
+    return result;
+  }
+
+  getTopicLinks(topicId: number): PostLinkRow[] {
+    return this.db
+      .prepare(
+        `SELECT pl.* FROM post_links pl
+         JOIN post_topics pt ON pt.tweet_id = pl.tweet_id
+         WHERE pt.topic_id = ?
+         GROUP BY pl.normalized_url
+         ORDER BY MIN(pl.id) ASC`,
+      )
+      .all(topicId) as PostLinkRow[];
+  }
+
+  savePostMedia(
+    tweetId: string,
+    mediaUrls: readonly string[],
+    kind: "image" | "video" = "image",
+    now = new Date(),
+  ): void {
+    if (mediaUrls.length === 0) return;
+    const createdAt = now.toISOString();
+    const insert = this.db.prepare(
+      "INSERT OR IGNORE INTO post_media(tweet_id, url, kind, created_at) VALUES(?,?,?,?)",
+    );
+    const tx = this.db.transaction(() => {
+      for (const url of mediaUrls) insert.run(tweetId, url, kind, createdAt);
+    });
+    tx();
+  }
+
+  getPostMedia(tweetId: string): PostMediaRow[] {
+    return this.db
+      .prepare("SELECT * FROM post_media WHERE tweet_id=? ORDER BY id ASC")
+      .all(tweetId) as PostMediaRow[];
+  }
+
+  upsertProject(
+    input: { projectKey: string; name: string; repoUrl?: string | null; homepageUrl?: string | null },
+    now = new Date(),
+  ): number {
+    const iso = now.toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO projects(project_key, name, repo_url, homepage_url, first_seen_at, last_seen_at, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?)
+         ON CONFLICT(project_key) DO UPDATE SET
+           name=COALESCE(NULLIF(excluded.name,''), projects.name),
+           repo_url=COALESCE(excluded.repo_url, projects.repo_url),
+           homepage_url=COALESCE(excluded.homepage_url, projects.homepage_url),
+           last_seen_at=CASE WHEN excluded.last_seen_at > projects.last_seen_at THEN excluded.last_seen_at ELSE projects.last_seen_at END,
+           updated_at=excluded.updated_at`,
+      )
+      .run(
+        input.projectKey,
+        input.name,
+        input.repoUrl ?? null,
+        input.homepageUrl ?? null,
+        iso,
+        iso,
+        iso,
+        iso,
+      );
+    const row = this.db
+      .prepare("SELECT id FROM projects WHERE project_key=?")
+      .get(input.projectKey) as { id: number };
+    return Number(row.id);
+  }
+
+  linkTopicProject(
+    topicId: number,
+    projectId: number,
+    relation: "primary" | "mentioned" = "primary",
+    now = new Date(),
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO topic_projects(topic_id, project_id, relation, created_at) VALUES(?,?,?,?)
+         ON CONFLICT(topic_id, project_id) DO UPDATE SET
+           relation=CASE WHEN excluded.relation='primary' THEN 'primary' ELSE topic_projects.relation END`,
+      )
+      .run(topicId, projectId, relation, now.toISOString());
+  }
+
+  getTopicProjects(topicId: number): ProjectRow[] {
+    return this.db
+      .prepare(
+        `SELECT p.* FROM projects p
+         JOIN topic_projects tp ON tp.project_id = p.id
+         WHERE tp.topic_id = ?
+         ORDER BY CASE tp.relation WHEN 'primary' THEN 0 ELSE 1 END, p.id ASC`,
+      )
+      .all(topicId) as ProjectRow[];
+  }
+
+  getProjectTopics(projectId: number): TopicRow[] {
+    return this.db
+      .prepare(
+        `SELECT t.* FROM topics t
+         JOIN topic_projects tp ON tp.topic_id = t.id
+         WHERE tp.project_id = ?
+         ORDER BY t.last_seen_at DESC, t.id ASC`,
+      )
+      .all(projectId) as TopicRow[];
+  }
+
+  getProjectByKey(projectKey: string): ProjectRow | null {
+    return (
+      (this.db.prepare("SELECT * FROM projects WHERE project_key=?").get(projectKey) as ProjectRow | undefined) ??
+      null
+    );
+  }
+
+  saveTopicEntities(topicId: number, entities: readonly ExtractedEntity[]): void {
+    const insert = this.db.prepare(
+      "INSERT INTO topic_entities(topic_id, entity, kind, weight) VALUES(?,?,?,?)",
+    );
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM topic_entities WHERE topic_id=?").run(topicId);
+      for (const item of entities) insert.run(topicId, item.entity, item.kind, item.weight);
+    });
+    tx();
+  }
+
+  getTopicEntities(topicId: number): TopicEntityRow[] {
+    return this.db
+      .prepare("SELECT * FROM topic_entities WHERE topic_id=? ORDER BY weight DESC, entity ASC")
+      .all(topicId) as TopicEntityRow[];
+  }
+
+  // ---------------------------------------------------------------------------
+  // V2 Web 平台多维查询、统计与搜索
+  // ---------------------------------------------------------------------------
+
+  queryTopicsV2(options: TopicQueryOptions = {}): TopicQueryResult {
+    const page = Math.max(1, Math.floor(options.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize ?? 24)));
+    const clauses: string[] = ["t.post_count > 0"];
+    const params: unknown[] = [];
+
+    if (options.excludePromoted !== false) {
+      clauses.push(
+        "EXISTS (SELECT 1 FROM post_topics pt JOIN posts p ON p.tweet_id = pt.tweet_id WHERE pt.topic_id = t.id AND p.is_promoted = 0)",
+      );
+    }
+
+    if (options.date) {
+      clauses.push(
+        `EXISTS (
+           SELECT 1 FROM post_topics pt
+           JOIN run_posts rp ON rp.tweet_id = pt.tweet_id
+           JOIN capture_runs cr ON cr.id = rp.run_id
+           WHERE pt.topic_id = t.id
+             AND (cr.status='completed' OR (cr.status IN ('interrupted','failed') AND cr.unique_posts > 0))
+             AND date(cr.started_at, 'localtime') = ?
+         )`,
+      );
+      params.push(options.date);
+    }
+
+    if (options.categoryIds && options.categoryIds.length > 0) {
+      const ph = options.categoryIds.map(() => "?").join(",");
+      clauses.push(
+        `EXISTS (SELECT 1 FROM topic_interests ti WHERE ti.topic_id = t.id AND ti.category_id IN (${ph}))`,
+      );
+      params.push(...options.categoryIds);
+    }
+
+    if (options.priority) {
+      if (options.priority === "C") {
+        clauses.push(
+          "NOT EXISTS (SELECT 1 FROM topic_interests ti WHERE ti.topic_id = t.id AND ti.priority IN ('S','A','B'))",
+        );
+      } else {
+        clauses.push("EXISTS (SELECT 1 FROM topic_interests ti WHERE ti.topic_id = t.id AND ti.priority = ?)");
+        params.push(options.priority);
+      }
+    }
+
+    if (options.status) {
+      clauses.push("t.status = ?");
+      params.push(options.status);
+    }
+
+    if (options.onlyUnread) {
+      clauses.push(
+        "NOT EXISTS (SELECT 1 FROM topic_marks tm WHERE tm.topic_id = t.id AND tm.read_at IS NOT NULL)",
+      );
+    }
+
+    if (options.onlyFavorite) {
+      clauses.push(
+        "EXISTS (SELECT 1 FROM topic_marks tm WHERE tm.topic_id = t.id AND tm.favorite_at IS NOT NULL)",
+      );
+    }
+
+    if (!options.includeDismissed) {
+      clauses.push(
+        "NOT EXISTS (SELECT 1 FROM topic_marks tm WHERE tm.topic_id = t.id AND tm.dismissed_at IS NOT NULL)",
+      );
+    }
+
+    if (options.projectId !== undefined) {
+      clauses.push("EXISTS (SELECT 1 FROM topic_projects tp WHERE tp.topic_id = t.id AND tp.project_id = ?)");
+      params.push(options.projectId);
+    }
+
+    const query = options.search?.trim();
+    if (query) {
+      const matchedPostIds = this.searchPosts(query, 200).map((p) => p.tweetId);
+      const like = `%${query.toLowerCase()}%`;
+      if (matchedPostIds.length > 0) {
+        const ph = matchedPostIds.map(() => "?").join(",");
+        clauses.push(
+          `(LOWER(t.title) LIKE ? OR LOWER(COALESCE(t.summary, '')) LIKE ? OR EXISTS (SELECT 1 FROM post_topics pt WHERE pt.topic_id = t.id AND pt.tweet_id IN (${ph})))`,
+        );
+        params.push(like, like, ...matchedPostIds);
+      } else {
+        clauses.push("(LOWER(t.title) LIKE ? OR LOWER(COALESCE(t.summary, '')) LIKE ?)");
+        params.push(like, like);
+      }
+    }
+
+    const where = `WHERE ${clauses.join(" AND ")}`;
+    const total = Number(
+      (this.db.prepare(`SELECT COUNT(*) AS n FROM topics t ${where}`).get(...params) as { n: number }).n,
+    );
+
+    const priorityExpr = `COALESCE((SELECT MAX(CASE ti.priority WHEN 'S' THEN 4 WHEN 'A' THEN 3 WHEN 'B' THEN 2 ELSE 1 END) FROM topic_interests ti WHERE ti.topic_id = t.id), 1)`;
+    const offset = (page - 1) * pageSize;
+    const items = this.db
+      .prepare(
+        `SELECT t.* FROM topics t ${where}
+         ORDER BY ${priorityExpr} DESC, t.observation_count DESC, t.last_seen_at DESC, t.id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, pageSize, offset) as TopicRow[];
+
+    return { total, page, pageSize, items };
+  }
+
+  getDashboardStats(date: string, excludePromoted: boolean): DashboardStats {
+    const brief = this.getDailyBrief(date, excludePromoted);
+    const validRunFilter = "(status='completed' OR (status IN ('interrupted','failed') AND unique_posts>0))";
+    const runs = this.db
+      .prepare(`SELECT id FROM capture_runs WHERE ${validRunFilter} AND date(started_at,'localtime')=?`)
+      .all(date) as Array<{ id: number }>;
+    const runIds = runs.map((r) => r.id);
+    let matchedPosts = 0;
+    if (runIds.length > 0) {
+      const ph = runIds.map(() => "?").join(",");
+      matchedPosts = Number(
+        (
+          this.db
+            .prepare(
+              `SELECT COUNT(DISTINCT rp.tweet_id) AS n FROM run_posts rp
+               JOIN post_interests pi ON pi.tweet_id = rp.tweet_id
+               WHERE rp.run_id IN (${ph}) AND pi.priority IN ('S','A','B')`,
+            )
+            .get(...runIds) as { n: number }
+        ).n,
+      );
+    }
+
+    const topicIds = brief.topics.map((t) => t.id);
+    const interestsMap = this.getTopicInterestsBatch(topicIds);
+    const marksMap = this.getTopicMarks(topicIds);
+
+    const priorityCounts: Record<InterestPriority, number> = { S: 0, A: 0, B: 0, C: 0 };
+    const categoryBuckets = new Map<
+      string,
+      { categoryId: string; priority: InterestPriority; topicCount: number; postCount: number }
+    >();
+    let matchedTopicCount = 0;
+    let unreadCount = 0;
+    let favoriteCount = 0;
+
+    for (const topic of brief.topics) {
+      const mark = marksMap.get(topic.id);
+      if (!mark?.read_at) unreadCount++;
+      if (mark?.favorite_at) favoriteCount++;
+      const ints = interestsMap.get(topic.id) ?? [];
+      if (ints.length === 0) {
+        priorityCounts.C += 1;
+        continue;
+      }
+      matchedTopicCount++;
+      const top = ints[0]!;
+      priorityCounts[top.priority] += 1;
+      for (const item of ints) {
+        const existing = categoryBuckets.get(item.category_id);
+        if (existing) {
+          existing.topicCount += 1;
+          existing.postCount += topic.postCount;
+        } else {
+          categoryBuckets.set(item.category_id, {
+            categoryId: item.category_id,
+            priority: item.priority,
+            topicCount: 1,
+            postCount: topic.postCount,
+          });
+        }
+      }
+    }
+
+    return {
+      date,
+      uniquePosts: brief.stats.uniquePosts,
+      matchedPosts,
+      topicCount: brief.stats.topicCount,
+      matchedTopicCount,
+      newTopicCount: brief.stats.newTopicCount,
+      surgingTopicCount: brief.stats.surgingTopicCount,
+      unreadCount,
+      favoriteCount,
+      priorityCounts,
+      categoryCounts: [...categoryBuckets.values()],
+    };
+  }
+
+  listCaptureRuns(limit = 50): RunRow[] {
+    return this.db
+      .prepare("SELECT * FROM capture_runs ORDER BY started_at DESC, id DESC LIMIT ?")
+      .all(limit) as RunRow[];
+  }
+
+  getTopTags(limit = 40): Array<{ tag: string; postCount: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT tag, COUNT(DISTINCT tweet_id) AS post_count
+         FROM post_tags
+         GROUP BY tag
+         ORDER BY post_count DESC, tag ASC
+         LIMIT ?`,
+      )
+      .all(limit) as Array<{ tag: string; post_count: number }>;
+    return rows.map((r) => ({ tag: r.tag, postCount: Number(r.post_count) }));
+  }
+
+  searchTopics(query: string, limit = 30): TopicRow[] {
+    return this.queryTopicsV2({ search: query, includeDismissed: true, page: 1, pageSize: limit }).items;
   }
 
   /**
@@ -998,9 +1710,11 @@ export class Repository {
     } else {
       this.refreshTopicStats(topicId, now);
       this.retitleTopic(topicId);
+      this.refreshTopicInterests(topicId, now);
     }
     this.refreshTopicStats(newTopicId, now);
     this.retitleTopic(newTopicId);
+    this.refreshTopicInterests(newTopicId, now);
     this.db
       .prepare("INSERT INTO topic_events(topic_id,run_id,kind,occurred_at,local_date,detail) VALUES(?,NULL,'discovered',?,?,?)")
       .run(newTopicId, iso, day, `从话题 #${topicId} 拆分出 ${ids.length} 条帖子`);

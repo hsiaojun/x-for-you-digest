@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { BrowserContext } from "playwright";
 import type { AppConfig } from "../config.js";
+import { loadInterestsConfig } from "../config.js";
 import { openPersistentContext } from "../browser/context.js";
 import { extractPosts } from "../browser/extractor.js";
 import { acquireBrowserProfileLock } from "../browser/lock.js";
@@ -13,6 +14,7 @@ import type { ExtractedPost } from "../domain/post.js";
 import { maxAgeMsFromHours, partitionByAge } from "../domain/post-age.js";
 import type { ClusterResult } from "./cluster.js";
 import { clusterTopics } from "./cluster.js";
+import { classifyPostsBatch } from "./classify.js";
 import { openDatabase } from "../db/index.js";
 import { Repository } from "../db/repository.js";
 import { log } from "../utils/logger.js";
@@ -66,12 +68,14 @@ export async function capture(
   // For You 会回溯到几天前的帖子；不设上限时「昨天发布、今天才看到」的内容
   // 会被当成今天的新发现沉淀成话题，简报里混进一批旧闻。
   const maxPostAgeMs = maxAgeMsFromHours(settings.maxPostAgeHours);
+  const interestsConfig = loadInterestsConfig();
 
   // 话题归并是“采集的一部分”，不是采集后的独立步骤：
   // Ctrl+C 中断时，已经看到的帖子也必须沉淀成话题，否则这批数据就白看了。
   const topics: ClusterResult = { assigned: 0, newTopics: 0, updatedTopics: 0, discovered: 0, resurfaced: 0, surging: 0, topicIds: [] };
   const clusterBatch = (posts: ExtractedPost[]): void => {
     if (posts.length === 0) return;
+    let batchTopicIds: number[] = [];
     try {
       const result = clusterTopics(repository, runId, posts);
       topics.assigned += result.assigned;
@@ -80,10 +84,17 @@ export async function capture(
       topics.discovered += result.discovered;
       topics.resurfaced += result.resurfaced;
       topics.surging += result.surging;
+      batchTopicIds = result.topicIds;
       for (const id of result.topicIds) if (!topics.topicIds.includes(id)) topics.topicIds.push(id);
     } catch (error) {
       // 聚类失败不能让已采集的帖子丢失：记录后继续采集。
       log(`run=${runId} 话题归并失败：${safeError(error)}`);
+    }
+    try {
+      classifyPostsBatch(repository, posts, interestsConfig, batchTopicIds);
+    } catch (error) {
+      // 兴趣打标失败同样不能中断采集流程。
+      log(`run=${runId} 兴趣分类失败：${safeError(error)}`);
     }
   };
 

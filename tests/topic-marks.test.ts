@@ -46,6 +46,26 @@ describe("topic marks", () => {
     db.close();
   });
 
+  it("supports dismissed_at and keeps the row until read, favorite, and dismissed are all cleared", () => {
+    const db = openDatabase(":memory:");
+    const repo = new Repository(db);
+    const id = seedTopic(repo, "d");
+
+    repo.setTopicDismissed(id, true, NOW);
+    let mark = repo.getTopicMark(id);
+    expect(mark?.dismissed_at).toBeTruthy();
+    expect(mark?.read_at).toBeNull();
+
+    repo.setTopicRead(id, true, NOW);
+    repo.setTopicRead(id, false, NOW);
+    mark = repo.getTopicMark(id);
+    expect(mark?.dismissed_at).toBeTruthy();
+
+    repo.setTopicDismissed(id, false, NOW);
+    expect(repo.getTopicMark(id)).toBeNull();
+    db.close();
+  });
+
   it("returns null / empty for unknown topics", () => {
     const db = openDatabase(":memory:");
     const repo = new Repository(db);
