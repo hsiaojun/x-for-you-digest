@@ -1215,17 +1215,33 @@ export class Repository {
     return rows.map((row) => Number(row.id));
   }
 
-  getInterestCategoryCounts(): Array<{
+  getInterestCategoryCounts(
+    options: { excludePromoted?: boolean; includeDismissed?: boolean } = {},
+  ): Array<{
     category_id: string;
     priority: InterestPriority;
     topic_count: number;
     post_count: number;
   }> {
+    const topicClauses: string[] = [];
+    if (options.excludePromoted !== false) {
+      topicClauses.push(
+        "EXISTS (SELECT 1 FROM post_topics pt JOIN posts p ON p.tweet_id = pt.tweet_id WHERE pt.topic_id = t.id AND p.is_promoted = 0)",
+      );
+    }
+    if (!options.includeDismissed) {
+      topicClauses.push(
+        "NOT EXISTS (SELECT 1 FROM topic_marks tm WHERE tm.topic_id = t.id AND tm.dismissed_at IS NOT NULL)",
+      );
+    }
+    const topicWhere = topicClauses.length > 0 ? `WHERE ${topicClauses.join(" AND ")}` : "";
     const topicRows = this.db
       .prepare(
-        `SELECT category_id, priority, COUNT(*) AS topic_count
-         FROM topic_interests
-         GROUP BY category_id`,
+        `SELECT ti.category_id, MAX(ti.priority) AS priority, COUNT(DISTINCT ti.topic_id) AS topic_count
+         FROM topic_interests ti
+         JOIN topics t ON t.id = ti.topic_id
+         ${topicWhere}
+         GROUP BY ti.category_id`,
       )
       .all() as Array<{ category_id: string; priority: InterestPriority; topic_count: number }>;
     const postRows = this.db

@@ -100,6 +100,7 @@ program
         staleAfterHours: Number(options.staleHours),
         force: Boolean(options.force),
         dryRun: Boolean(options.dryRun),
+        autoExpandInterests: !options.dryRun,
       });
       for (const outcome of report.outcomes) {
         const suffix = outcome.reason ? `（${outcome.reason}）` : "";

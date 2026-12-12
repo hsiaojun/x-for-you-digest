@@ -62,7 +62,13 @@ const BROAD_PLATFORM_TERMS = new Set([
   "amazon",
   "twitter",
   "ai",
+  "api",
+  "app",
+  "code",
+  "dev",
   "llm",
+  "model",
+  "models",
   "agent",
   "agents",
   "coding",
@@ -362,6 +368,12 @@ export interface TopicCard {
   category: string;
   /** 归纳可信度：帖子少或互相矛盾时为 low。 */
   confidence: "low" | "medium" | "high";
+  /** LLM 推荐归属的兴趣分类 ID 或新分类名称（用于动态扩展分类）。 */
+  suggestedCategories?: string[];
+  /** LLM 提炼的动态技术标签（用于动态扩展关键词库）。 */
+  suggestedTags?: string[];
+  /** LLM 针对该话题量身定制的 ChatGPT 深度研究提示词。 */
+  researchPrompt?: string;
 }
 
 export const TOPIC_CATEGORIES = [
@@ -388,6 +400,9 @@ export function parseTopicCard(raw: unknown): TopicCard | null {
   if (!whatItIs) return null;
   const confidence = value.confidence === "high" || value.confidence === "medium" ? value.confidence : "low";
   const category = (TOPIC_CATEGORIES as readonly string[]).includes(text(value.category)) ? text(value.category) : "其他";
+  const suggestedCategories = list(value.suggestedCategories).slice(0, 4);
+  const suggestedTags = list(value.suggestedTags).slice(0, 6);
+  const researchPrompt = text(value.researchPrompt).slice(0, 3000);
   return {
     whatItIs,
     whyItMatters: text(value.whyItMatters),
@@ -395,5 +410,8 @@ export function parseTopicCard(raw: unknown): TopicCard | null {
     openQuestions: list(value.openQuestions),
     category,
     confidence,
+    ...(suggestedCategories.length > 0 ? { suggestedCategories } : {}),
+    ...(suggestedTags.length > 0 ? { suggestedTags } : {}),
+    ...(researchPrompt ? { researchPrompt } : {}),
   };
 }

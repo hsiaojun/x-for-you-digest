@@ -247,6 +247,24 @@ describe("X Intel Web V2 REST API & static security", () => {
     const llmJson = JSON.parse(llmText);
     expect(llmJson.http.apiKeyEnv).toBe("DEEPSEEK_API_KEY");
     expect(llmJson.http.apiKeyPresent).toBe(true);
+
+    // Dismissing a topic must keep /api/categories topicCount aligned with /api/topics total
+    const beforeCats = await fetch(`${baseUrl}/api/categories`).then((r) => r.json());
+    const beforeAiAgent = beforeCats.categories.find((c: { id: string }) => c.id === "ai-agent");
+    const beforeList = await fetch(`${baseUrl}/api/topics?category=ai-agent`).then((r) => r.json());
+    expect(beforeAiAgent.topicCount).toBe(beforeList.total);
+    expect(beforeAiAgent.topicCount).toBe(1);
+
+    await fetch(`${baseUrl}/api/topics/${beforeList.items[0].id}/state`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dismissed: true }),
+    });
+    const afterCats = await fetch(`${baseUrl}/api/categories`).then((r) => r.json());
+    const afterAiAgent = afterCats.categories.find((c: { id: string }) => c.id === "ai-agent");
+    const afterList = await fetch(`${baseUrl}/api/topics?category=ai-agent`).then((r) => r.json());
+    expect(afterAiAgent.topicCount).toBe(afterList.total);
+    expect(afterAiAgent.topicCount).toBe(0);
   });
 
   it("serves static index.html and blocks directory traversal attempts", async () => {

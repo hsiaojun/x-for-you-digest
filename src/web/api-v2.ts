@@ -33,6 +33,7 @@ import {
 } from "../integration/chatgpt.js";
 import { validateDate } from "../jobs/brief.js";
 import { classifyAll } from "../jobs/classify.js";
+import { generateDynamicResearchPrompt } from "../jobs/enrich.js";
 import { defaultLlmConfig, resolveProvider } from "../llm/index.js";
 import { localDateKey } from "../utils/time.js";
 
@@ -412,6 +413,17 @@ export async function handleV2Api(
         return true;
       }
       const mode: TopicAnalysisMode = parsedBody.data.mode ?? "topic_research";
+      let customPrompt = detail.card?.researchPrompt ?? null;
+      if (!customPrompt && mode === "topic_research") {
+        const db = openDatabase(ctx.config.databasePath);
+        try {
+          customPrompt = await generateDynamicResearchPrompt(new Repository(db), ctx.config, topicId);
+        } catch {
+          customPrompt = null;
+        } finally {
+          db.close();
+        }
+      }
       const payload = buildTopicPayload({
         topicId: detail.id,
         title: detail.title,
@@ -428,6 +440,7 @@ export async function handleV2Api(
           publishedAt: p.publishedAt,
         })),
         analysisMode: mode,
+        customPrompt,
       });
       const fallbackPrompt = buildTopicResearchPrompt(payload);
       const postFallbackPrompts = Object.fromEntries(
@@ -478,9 +491,13 @@ export async function handleV2Api(
 
   if (method === "GET" && pathname === "/api/categories") {
     const interestsConfig = loadInterestsConfig(ctx.interestsPath);
+    const includeDismissed = url.searchParams.get("includeDismissed") === "1";
     const db = openDatabase(ctx.config.databasePath);
     try {
-      const counts = new Repository(db).getInterestCategoryCounts();
+      const counts = new Repository(db).getInterestCategoryCounts({
+        excludePromoted: ctx.config.excludePromotedFromDigest,
+        includeDismissed,
+      });
       const countMap = new Map(counts.map((c) => [c.category_id, c]));
       ctx.sendJson(res, 200, {
         categories: interestsConfig.categories.map((cat) => {

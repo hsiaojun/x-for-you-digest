@@ -32,22 +32,9 @@ import type {
   TopicMark,
 } from "./types";
 
-const VIEW_CATEGORIES: Partial<Record<NavView, string[]>> = {
-  openai: ["openai"],
-  "google-ai": ["google-ai"],
-  "github-oss": ["github-oss"],
-  "ai-agent": ["ai-agent", "ai-coding"],
-  tools: ["mac-ios", "ai-productivity", "infra-network", "scraping"],
-};
-
 const VIEW_TITLES: Record<NavView, string> = {
   today: "今日情报",
-  openai: "OpenAI 生态专区",
-  "google-ai": "Google AI 生态专区",
-  "github-oss": "GitHub 开源项目专区",
-  "ai-agent": "AI Agent 与编程工具专区",
-  tools: "实用工具与基础设施专区",
-  library: "历史话题库",
+  library: "全部话题",
   favorites: "我的收藏",
   search: "全局搜索",
   runs: "采集记录",
@@ -86,11 +73,14 @@ export function App() {
   }, []);
 
   const loadCategoriesAndDashboard = useCallback(async (targetDate?: string) => {
-    const [dash, catRes] = await Promise.all([fetchDashboard(targetDate || undefined), fetchCategories()]);
+    const [dash, catRes] = await Promise.all([
+      fetchDashboard(targetDate || undefined),
+      fetchCategories(includeDismissed),
+    ]);
     setDashboard(dash);
     setCategories(catRes.categories);
     if (!targetDate && dash.date) setDate(dash.date);
-  }, []);
+  }, [includeDismissed]);
 
   const loadList = useCallback(async () => {
     if (activeView === "search" || activeView === "settings") return;
@@ -102,9 +92,7 @@ export function App() {
 
     setLoading(true);
     try {
-      const mappedCats = selectedCategoryFilter
-        ? [selectedCategoryFilter]
-        : VIEW_CATEGORIES[activeView];
+      const mappedCats = selectedCategoryFilter ? [selectedCategoryFilter] : undefined;
 
       const res = await fetchTopics({
         date: activeView === "today" ? date || undefined : undefined,
@@ -134,6 +122,46 @@ export function App() {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  // 页面加载或刷新时，若后台仍有采集/归纳任务在跑，自动接管轮询并在结束后刷新数据。
+  useEffect(() => {
+    let active = true;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const syncRunningState = async () => {
+      try {
+        const st = await fetchCaptureStatus();
+        if (!active || !st.running) return;
+        setCapturing(true);
+        setCaptureProgress(st);
+        pollTimer = setInterval(() => {
+          void fetchCaptureStatus()
+            .then((next) => {
+              if (!active) return;
+              if (!next.running) {
+                if (pollTimer) clearInterval(pollTimer);
+                pollTimer = null;
+                setCapturing(false);
+                setCaptureProgress(null);
+                showToast("后台采集与 AI 卡片归纳已完成");
+                void refreshAll();
+                return;
+              }
+              setCaptureProgress(next);
+            })
+            .catch(() => {});
+        }, 1000);
+      } catch {
+        // 忽略初始探测异常
+      }
+    };
+
+    void syncRunningState();
+    return () => {
+      active = false;
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [refreshAll, showToast]);
 
   useEffect(() => {
     return subscribeTaskUpdates((evt) => {
@@ -168,6 +196,9 @@ export function App() {
       );
       if (detail?.id === id) {
         setDetail((prev) => (prev ? { ...prev, mark: res.mark } : prev));
+      }
+      if (patch.dismissed !== undefined) {
+        await loadCategoriesAndDashboard(date || undefined);
       }
       showToast("状态已更新");
     } catch (error) {
@@ -257,7 +288,7 @@ export function App() {
   const totalPages = Math.max(1, Math.ceil(totalTopics / 24));
 
   return (
-    <div className="flex min-h-screen bg-slate-950 text-slate-100">
+    <div className="flex min-h-[100dvh] bg-[#0a0b0e] text-zinc-100">
       {/* 桌面侧边栏 */}
       <div className="hidden lg:flex">
         <Sidebar
@@ -271,7 +302,7 @@ export function App() {
       {/* 移动端抽屉侧边栏 */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileMenuOpen(false)} />
+          <div className="fixed inset-0 bg-black/70 backdrop-blur-xs" onClick={() => setMobileMenuOpen(false)} />
           <div className="relative z-10 flex">
             <Sidebar
               activeView={activeView}
@@ -285,17 +316,17 @@ export function App() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* 顶部控制栏 */}
-        <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-950/90 px-4 py-3 backdrop-blur lg:px-6">
+        <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] bg-[#0a0b0e]/85 px-5 py-3.5 backdrop-blur-md lg:px-8">
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="rounded-lg border border-slate-800 p-1.5 text-slate-300 lg:hidden"
+              className="rounded-lg border border-white/[0.08] p-1.5 text-zinc-300 lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
             <div>
-              <h1 className="text-base font-bold text-slate-100">
+              <h1 className="text-[17px] font-semibold tracking-tight text-zinc-100">
                 {detail
                   ? `话题详情 #${detail.id}`
                   : selectedCategoryFilter
@@ -303,9 +334,8 @@ export function App() {
                     : VIEW_TITLES[activeView]}
               </h1>
               {dashboard && activeView === "today" && !detail && (
-                <div className="text-xs text-slate-400">
-                  今日推文 {dashboard.uniquePosts} · 匹配兴趣 {dashboard.matchedPosts} · 聚合话题{" "}
-                  {dashboard.topicCount}
+                <div className="text-xs text-zinc-500">
+                  {dashboard.date} · 今日阅读 {dashboard.uniquePosts} 帖，聚合 {dashboard.topicCount} 个话题
                 </div>
               )}
             </div>
@@ -320,30 +350,30 @@ export function App() {
                   setDate(e.target.value);
                   setPage(1);
                 }}
-                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200"
+                className="rounded-lg border border-white/[0.09] bg-[#14171d] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-blue-500/60"
               />
             )}
             <button
               type="button"
               onClick={() => void handleSummary()}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#14171d] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-white active:translate-y-[0.5px]"
             >
-              <FileText className="h-3.5 w-3.5" />
+              <FileText className="h-3.5 w-3.5 text-zinc-400" />
               今日汇总
             </button>
             <button
               type="button"
               onClick={() => void refreshAll()}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#14171d] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.08] hover:text-white active:translate-y-[0.5px]"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
               刷新
             </button>
             <button
               type="button"
               disabled={capturing}
               onClick={() => void handleCapture()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500 active:translate-y-[0.5px] disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
               {capturing ? "采集中..." : "开始采集"}
@@ -354,12 +384,13 @@ export function App() {
         {/* 采集实时进度条 */}
         {capturing && (
           <div className="border-b border-sky-500/30 bg-sky-950/30 px-6 py-2.5 text-xs text-sky-200">
-            <div className="flex items-center justify-between">
-              <span>
-                正在打开专用浏览器采集 For You（保持登录即可）· 已采{" "}
-                {captureProgress?.uniquePosts ?? 0} 帖 · 滚动 {captureProgress?.scrollCount ?? 0} 轮
+            <div className="flex items-center justify-between gap-4">
+              <span className="truncate">
+                {captureProgress?.phase === "enrich"
+                  ? `采集已完成（${captureProgress.uniquePosts} 帖）· 正在生成 AI 话题卡片（${captureProgress.enrichCurrent ?? 0}/${captureProgress.enrichTotal ?? 0}）${captureProgress.enrichTitle ? `：${captureProgress.enrichTitle}` : ""}`
+                  : `正在打开专用浏览器采集 For You（保持登录即可）· 已采 ${captureProgress?.uniquePosts ?? 0} 帖 · 滚动 ${captureProgress?.scrollCount ?? 0} 轮`}
               </span>
-              <span className="tabular-nums">
+              <span className="shrink-0 tabular-nums">
                 {Math.round((captureProgress?.elapsedMs ?? 0) / 1000)}s
               </span>
             </div>
@@ -385,7 +416,7 @@ export function App() {
         )}
 
         {/* 主内容区域 */}
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 lg:px-6">
+        <main className="mx-auto w-full max-w-[1320px] flex-1 px-5 py-6 lg:px-8">
           {detail ? (
             <TopicDetailView
               detail={detail}
@@ -407,30 +438,30 @@ export function App() {
             <SettingsView onSaved={() => void refreshAll()} onToast={showToast} />
           ) : (
             <div className="space-y-5">
-              {/* 今日概况卡片 */}
+              {/* 今日概况指标带 */}
               {activeView === "today" && dashboard && (
-                <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-                    <div className="text-xs text-slate-400">今日推文</div>
-                    <div className="mt-1 text-2xl font-bold tabular-nums text-slate-100">
+                <section className="grid grid-cols-2 divide-y divide-white/[0.06] rounded-2xl border border-white/[0.07] bg-[#12141a] sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+                  <div className="px-5 py-4">
+                    <div className="text-[11px] font-medium text-zinc-500">今日推文</div>
+                    <div className="mt-1 text-2xl font-semibold tracking-tight tabular-nums text-zinc-100">
                       {dashboard.uniquePosts}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-                    <div className="text-xs text-slate-400">匹配兴趣</div>
-                    <div className="mt-1 text-2xl font-bold tabular-nums text-sky-300">
+                  <div className="px-5 py-4">
+                    <div className="text-[11px] font-medium text-zinc-500">匹配兴趣</div>
+                    <div className="mt-1 text-2xl font-semibold tracking-tight tabular-nums text-blue-400">
                       {dashboard.matchedPosts}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-                    <div className="text-xs text-slate-400">聚合话题</div>
-                    <div className="mt-1 text-2xl font-bold tabular-nums text-emerald-300">
+                  <div className="px-5 py-4">
+                    <div className="text-[11px] font-medium text-zinc-500">聚合话题</div>
+                    <div className="mt-1 text-2xl font-semibold tracking-tight tabular-nums text-emerald-400">
                       {dashboard.topicCount}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-                    <div className="text-xs text-slate-400">核心关注 (S 级)</div>
-                    <div className="mt-1 text-2xl font-bold tabular-nums text-amber-300">
+                  <div className="px-5 py-4">
+                    <div className="text-[11px] font-medium text-zinc-500">核心关注 (S 级)</div>
+                    <div className="mt-1 text-2xl font-semibold tracking-tight tabular-nums text-amber-400">
                       {dashboard.priorityCounts.S}
                     </div>
                   </div>
@@ -439,9 +470,8 @@ export function App() {
 
               {/* 筛选工具条 */}
               {showTopicControls && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-900/60 px-4 py-2.5 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-slate-400">优先级：</span>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3.5 text-xs">
+                  <div className="inline-flex items-center gap-1 rounded-xl border border-white/[0.07] bg-[#12141a] p-1">
                     {(["", "S", "A", "B", "C"] as const).map((p) => (
                       <button
                         key={p || "all"}
@@ -450,19 +480,19 @@ export function App() {
                           setPriorityFilter(p);
                           setPage(1);
                         }}
-                        className={`rounded-md px-2.5 py-1 font-medium ${
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                           priorityFilter === p
-                            ? "bg-sky-600 text-white"
-                            : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                            ? "bg-white/[0.1] text-white"
+                            : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
-                        {p || "全部"}
+                        {p ? `${p} 级` : "全部"}
                       </button>
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3 text-slate-300">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-4 text-zinc-400">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 transition hover:text-zinc-200">
                       <input
                         type="checkbox"
                         checked={onlyUnread}
@@ -470,10 +500,11 @@ export function App() {
                           setOnlyUnread(e.target.checked);
                           setPage(1);
                         }}
+                        className="accent-blue-500"
                       />
                       只看未读
                     </label>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 transition hover:text-zinc-200">
                       <input
                         type="checkbox"
                         checked={includeDismissed}
@@ -481,20 +512,36 @@ export function App() {
                           setIncludeDismissed(e.target.checked);
                           setPage(1);
                         }}
+                        className="accent-blue-500"
                       />
                       显示已忽略
                     </label>
-                    <span className="tabular-nums text-slate-500">共 {totalTopics} 个话题</span>
+                    <span className="tabular-nums text-zinc-500">共 {totalTopics} 个话题</span>
                   </div>
                 </div>
               )}
 
               {/* 话题卡片网格 */}
               {loading ? (
-                <div className="py-16 text-center text-sm text-slate-400">正在加载话题…</div>
+                <div className="grid gap-4 md:grid-cols-2">
+                  {[0, 1, 2, 3].map((i) => (
+                    <div
+                      key={i}
+                      className="h-44 animate-pulse rounded-2xl border border-white/[0.05] bg-[#14171d]/60 p-5"
+                    >
+                      <div className="h-3 w-36 rounded bg-white/[0.06]" />
+                      <div className="mt-4 h-5 w-3/4 rounded bg-white/[0.08]" />
+                      <div className="mt-3 h-3 w-full rounded bg-white/[0.04]" />
+                      <div className="mt-2 h-3 w-2/3 rounded bg-white/[0.04]" />
+                    </div>
+                  ))}
+                </div>
               ) : topics.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-800 py-16 text-center text-sm text-slate-400">
-                  当前筛选条件下暂无话题。您可以切换日期、放宽筛选条件或点击右上角「开始采集」。
+                <div className="rounded-2xl border border-dashed border-white/[0.09] bg-[#12141a]/40 py-16 text-center">
+                  <div className="text-sm font-medium text-zinc-300">当前筛选条件下暂无话题</div>
+                  <div className="mt-1 text-xs text-zinc-500">
+                    可切换日期、放宽筛选条件，或点击右上角「开始采集」获取最新技术情报
+                  </div>
                 </div>
               ) : (
                 <>

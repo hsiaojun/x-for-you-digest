@@ -5,9 +5,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { loadInterestsConfig, saveInterestsConfig } from "../src/config.js";
 import { openDatabase } from "../src/db/index.js";
 import { Repository } from "../src/db/repository.js";
-import { classifyPost, DEFAULT_INTERESTS_CONFIG } from "../src/domain/interest.js";
+import { aggregateTopicInterests, classifyPost, DEFAULT_INTERESTS_CONFIG } from "../src/domain/interest.js";
 import type { ExtractedPost } from "../src/domain/post.js";
 import { classifyAll } from "../src/jobs/classify.js";
+import { applyDynamicInterestsFromCard } from "../src/jobs/enrich.js";
 import { clusterTopics } from "../src/jobs/cluster.js";
 
 const tempDirs: string[] = [];
@@ -236,6 +237,67 @@ describe("SQLite interest persistence, classifyAll, merge and split sync", () =>
     const merged = repo.mergeTopics(p1TopicId, [splitRes.newTopicId], now);
     expect(merged).toBe(1);
     expect(repo.getTopicInterests(p1TopicId).length).toBeGreaterThan(0);
+
+    db.close();
+  });
+
+  it("filters incidental mentions from secondary categories and prioritizes majority category", () => {
+    const config = loadInterestsConfig();
+    const postMatches = [
+      classifyPost({ text: "DeepSeek V4.1 Flash 1017 released on DeepSeek API" }, config).matches,
+      classifyPost({ text: "DeepSeek V4.1 benchmark results and token pricing" }, config).matches,
+      classifyPost({ text: "Testing DeepSeek V4.1 via Ollama Cloud" }, config).matches,
+      classifyPost({ text: "DeepSeek 1017 latency drops significantly in coding benchmarks" }, config).matches,
+      classifyPost({ text: "DeepSeek 1017 compared with Gemini in one side test" }, config).matches,
+    ];
+
+    const aggregated = aggregateTopicInterests(postMatches);
+    expect(aggregated.length).toBe(1);
+    expect(aggregated[0]?.categoryId).toBe("llm-inference");
+    expect(aggregated[0]?.isPrimary).toBe(true);
+    expect(aggregated[0]?.matchedTags[0]).toBe("DeepSeek");
+  });
+
+  it("dynamically expands categories and keywords into isolated interests config from LLM card", () => {
+    const db = openDatabase(":memory:");
+    const repo = new Repository(db);
+    const now = new Date("2026-12-11T12:00:00.000Z");
+    const dir = mkdtempSync(join(tmpdir(), "x-dyn-interests-"));
+    tempDirs.push(dir);
+    const interestsPath = join(dir, "interests.json");
+    const config = loadInterestsConfig();
+    saveInterestsConfig(config, interestsPath);
+
+    const runId = repo.createRun(now.toISOString());
+    const posts = [makePost("dyn1", "A brand new AI RedTeam framework just launched")];
+    repo.recordPost(runId, posts[0]!, 0, 1, now.toISOString());
+    repo.finishRun(runId, "completed", "target_reached", 1);
+    clusterTopics(repo, runId, posts, now);
+    const topicId = repo.getTopicIdForPost("dyn1")!;
+
+    applyDynamicInterestsFromCard(
+      repo,
+      config,
+      topicId,
+      {
+        whatItIs: "开源 AI 安全红队评测框架",
+        whyItMatters: "",
+        keyFacts: [],
+        openQuestions: [],
+        category: "AI / LLM",
+        confidence: "medium",
+        suggestedCategories: ["AI 安全与红队"],
+        suggestedTags: ["RedTeamKit", "PromptGuard"],
+      },
+      now,
+      { persist: true, interestsPath },
+    );
+
+    const reloaded = loadInterestsConfig(interestsPath);
+    const addedCat = reloaded.categories.find((c) => c.name === "AI 安全与红队");
+    expect(addedCat).toBeDefined();
+    expect(addedCat?.keywords).toEqual(expect.arrayContaining(["RedTeamKit", "PromptGuard"]));
+    expect(repo.getTopicInterests(topicId).some((row) => row.category_id === addedCat?.id)).toBe(true);
 
     db.close();
   });

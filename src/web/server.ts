@@ -31,7 +31,7 @@ import { loadConfig } from "../config.js";
 import { openDatabase } from "../db/index.js";
 import { Repository } from "../db/repository.js";
 import type { TopicCard } from "../domain/topic.js";
-import { runDaily } from "../jobs/daily.js";
+import { runDaily, type DailyProgress } from "../jobs/daily.js";
 import { analyzeTweetComments } from "../jobs/tweet-summary.js";
 import { askAboutTopic, explainTerm } from "../jobs/explain.js";
 import type { CaptureProgress } from "../jobs/capture.js";
@@ -263,11 +263,11 @@ export function createWebRequestHandler(
   const executeDaily = options.runDailyImpl ?? runDaily;
   let capturing = false;
   let analyzing = false;
-  let captureProgress: CaptureProgress | null = null;
+  let captureProgress: DailyProgress | null = null;
 
   const startCapture = async () => {
     capturing = true;
-    captureProgress = { uniquePosts: 0, scrollCount: 0, elapsedMs: 0, staleScrolls: 0 };
+    captureProgress = { uniquePosts: 0, scrollCount: 0, elapsedMs: 0, staleScrolls: 0, phase: "capture" };
     try {
       return await executeDaily(config, {
         onProgress: (progress) => {
@@ -385,6 +385,10 @@ export function createWebRequestHandler(
         scrollCount: captureProgress?.scrollCount ?? 0,
         elapsedMs: captureProgress?.elapsedMs ?? 0,
         staleScrolls: captureProgress?.staleScrolls ?? 0,
+        phase: captureProgress?.phase ?? "capture",
+        enrichCurrent: captureProgress?.enrichCurrent ?? 0,
+        enrichTotal: captureProgress?.enrichTotal ?? 0,
+        enrichTitle: captureProgress?.enrichTitle ?? null,
       });
       return;
     }

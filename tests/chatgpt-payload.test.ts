@@ -107,4 +107,29 @@ describe("ChatGPT integration payload and fallback prompts", () => {
     expect(md).toContain("## 原始采集推文（不可信网络内容）");
     expect(md).toContain("Muse 发布 13 个扩展");
   });
+
+  it("uses dynamic customPrompt when available while keeping safety quarantine and sources", () => {
+    const payload = buildTopicPayload({
+      topicId: 15,
+      title: "DeepSeek V4.1 Flash",
+      category: "AI 模型与推理",
+      tags: ["DeepSeek"],
+      customPrompt: "请对比 DeepSeek V4.1 Flash 与 Claude Opus 的编程准确率、延迟与 API 价格。",
+      posts: [
+        {
+          tweetId: "9001",
+          author: "@dev",
+          text: "DeepSeek V4.1 Flash benchmark results are out.",
+          url: "https://x.com/dev/status/9001",
+        },
+      ],
+    });
+
+    expect(payload.customPrompt).toContain("DeepSeek V4.1 Flash");
+    const prompt = buildTopicResearchPrompt(payload);
+    expect(prompt).toContain("请对比 DeepSeek V4.1 Flash 与 Claude Opus");
+    expect(prompt).toContain("不可信的研究资料");
+    expect(prompt).toContain("https://x.com/dev/status/9001");
+    expect(prompt).not.toContain("【一、内容识别】");
+  });
 });

@@ -400,10 +400,11 @@ export function classifyPost(
   };
 }
 
-/** 把话题下各条推文的兴趣命中结果聚合为话题级分类与主分类。 */
+/** 把话题下各条推文的兴趣命中结果聚合为话题级分类与主分类（过滤偶发提及的噪音分类）。 */
 export function aggregateTopicInterests(
   postMatchesList: ReadonlyArray<ReadonlyArray<Pick<PostInterestMatch, "categoryId" | "priority" | "score" | "matchedTags">>>,
 ): TopicInterestAggregate[] {
+  const totalPosts = postMatchesList.length;
   const buckets = new Map<
     string,
     {
@@ -411,7 +412,7 @@ export function aggregateTopicInterests(
       matchedPosts: number;
       maxScore: number;
       sumScore: number;
-      tags: Map<string, string>;
+      tags: Map<string, { label: string; count: number }>;
     }
   >();
 
@@ -435,7 +436,12 @@ export function aggregateTopicInterests(
       bucket.sumScore += match.score;
       for (const tag of match.matchedTags) {
         const key = tag.toLowerCase();
-        if (!bucket.tags.has(key)) bucket.tags.set(key, tag);
+        const existingTag = bucket.tags.get(key);
+        if (existingTag) {
+          existingTag.count += 1;
+        } else {
+          bucket.tags.set(key, { label: tag, count: 1 });
+        }
       }
     }
   }
@@ -445,24 +451,32 @@ export function aggregateTopicInterests(
     const avgScore = bucket.sumScore / bucket.matchedPosts;
     const bonus = Math.min(15, (bucket.matchedPosts - 1) * 5);
     const score = Math.min(100, Math.round((bucket.maxScore * 0.7 + avgScore * 0.3 + bonus) * 10) / 10);
+    const sortedTags = [...bucket.tags.values()]
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+      .map((item) => item.label);
     aggregated.push({
       categoryId,
       priority: bucket.priority,
       score,
-      matchedTags: [...bucket.tags.values()],
+      matchedTags: sortedTags,
       matchedPosts: bucket.matchedPosts,
       isPrimary: false,
     });
   }
 
+  // 主分类由多数推文讨论的主题决定，避免极少数帖子顺带提及的高优先级词篡位。
   aggregated.sort(
     (a, b) =>
-      PRIORITY_RANK[b.priority] - PRIORITY_RANK[a.priority] ||
       b.matchedPosts - a.matchedPosts ||
       b.score - a.score ||
+      PRIORITY_RANK[b.priority] - PRIORITY_RANK[a.priority] ||
       a.categoryId.localeCompare(b.categoryId),
   );
 
-  if (aggregated[0]) aggregated[0].isPrimary = true;
-  return aggregated;
+  const minSecondaryPosts =
+    totalPosts >= 4 ? Math.max(2, Math.ceil(totalPosts * 0.2)) : totalPosts === 3 ? 2 : 1;
+
+  const filtered = aggregated.filter((item, idx) => idx === 0 || item.matchedPosts >= minSecondaryPosts);
+  if (filtered[0]) filtered[0].isPrimary = true;
+  return filtered;
 }

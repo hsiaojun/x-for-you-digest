@@ -126,8 +126,8 @@ export async function exportTopicMarkdown(id: number): Promise<string> {
   return res.text();
 }
 
-export function fetchCategories(): Promise<{ categories: CategorySummary[] }> {
-  return apiFetch(`/api/categories`);
+export function fetchCategories(includeDismissed = false): Promise<{ categories: CategorySummary[] }> {
+  return apiFetch(`/api/categories${includeDismissed ? "?includeDismissed=1" : ""}`);
 }
 
 export function searchLocal(

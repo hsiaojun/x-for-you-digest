@@ -165,6 +165,10 @@ export interface CaptureStatus {
   scrollCount: number;
   elapsedMs: number;
   staleScrolls: number;
+  phase?: "capture" | "enrich";
+  enrichCurrent?: number;
+  enrichTotal?: number;
+  enrichTitle?: string | null;
 }
 
 export interface CaptureRunItem {
@@ -216,11 +220,6 @@ export interface SearchPostItem {
 
 export type NavView =
   | "today"
-  | "openai"
-  | "google-ai"
-  | "github-oss"
-  | "ai-agent"
-  | "tools"
   | "library"
   | "favorites"
   | "search"

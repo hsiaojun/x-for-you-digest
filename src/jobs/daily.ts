@@ -6,6 +6,13 @@ import { openDatabase } from "../db/index.js";
 import { Repository } from "../db/repository.js";
 import { localDateKey } from "../utils/time.js";
 
+export interface DailyProgress extends CaptureProgress {
+  phase?: "capture" | "enrich";
+  enrichCurrent?: number;
+  enrichTotal?: number;
+  enrichTitle?: string;
+}
+
 export interface DailyResult {
   capture: CaptureResult;
   brief: BriefResult | null;
@@ -27,11 +34,17 @@ export async function runDaily(
     maxDurationMinutes?: number;
     skipEnrich?: boolean;
     enrichLimit?: number;
-    /** 采集进度回调，供网页进度条使用。 */
-    onProgress?: (progress: CaptureProgress) => void;
+    /** 采集与归纳进度回调，供网页进度条使用。 */
+    onProgress?: (progress: DailyProgress) => void;
   } = {},
 ): Promise<DailyResult> {
-  const captureResult = await capture(config, options, { onProgress: options.onProgress });
+  let lastCaptureProgress: CaptureProgress = { uniquePosts: 0, scrollCount: 0, elapsedMs: 0, staleScrolls: 0 };
+  const captureResult = await capture(config, options, {
+    onProgress: (p) => {
+      lastCaptureProgress = p;
+      options.onProgress?.({ ...p, phase: "capture" });
+    },
+  });
   const date = options.date ?? localDateKey();
 
   let validPosts = 0;
@@ -50,6 +63,16 @@ export async function runDaily(
       enrich = await enrichTopics(new Repository(enrichDb), config, {
         topicIds: captureResult.topics.topicIds,
         limit: options.enrichLimit ?? 20,
+        autoExpandInterests: true,
+        onProgress: (info) => {
+          options.onProgress?.({
+            ...lastCaptureProgress,
+            phase: "enrich",
+            enrichCurrent: info.current,
+            enrichTotal: info.total,
+            enrichTitle: info.title,
+          });
+        },
       });
     } finally {
       enrichDb.close();

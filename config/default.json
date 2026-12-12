@@ -18,8 +18,19 @@
     "timeoutMs": 180000,
     "cliHarnesses": [
       {
-        "name": "codex",
+        "name": "claude-code",
         "enabled": true,
+        "command": "claude",
+        "args": [
+          "-p",
+          "--tools",
+          "",
+          "--no-session-persistence"
+        ]
+      },
+      {
+        "name": "codex",
+        "enabled": false,
         "command": "codex",
         "args": [
           "exec",

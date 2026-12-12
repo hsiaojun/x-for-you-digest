@@ -19,7 +19,11 @@
         "MCP",
         "o3",
         "o4",
-        "Sora"
+        "Sora",
+        "ChatGPT Plus",
+        "Claude Pro",
+        "AI 订阅额度",
+        "token 折算"
       ],
       "caseSensitiveKeywords": [],
       "aliases": [
@@ -58,7 +62,15 @@
         "Veo",
         "NotebookLM",
         "Vertex AI",
-        "Stitch"
+        "Stitch",
+        "Google Antigravity",
+        "Agent 编程工具",
+        "遥测设置",
+        "账号验证",
+        "Spotlight 索引",
+        "Gemini 4 Neon",
+        "Codex",
+        "推理级别"
       ],
       "caseSensitiveKeywords": [],
       "aliases": [
@@ -98,7 +110,10 @@
         "Cline",
         "Aider",
         "Codex CLI",
-        "Vibe Coding"
+        "Vibe Coding",
+        "magpie",
+        "cc Switch",
+        "AI 编程客户端"
       ],
       "caseSensitiveKeywords": [],
       "aliases": [
